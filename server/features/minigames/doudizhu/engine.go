@@ -59,6 +59,13 @@ func (e *Engine) initWithMode(players []map[string]interface{}, ruleMode string)
 	state["lastPlay"] = nil
 	state["lastPlayOwner"] = ""
 	state["pendingScore"] = 0
+	// 1.9.6-A1（task-140）：权威倍数与结算字段。multiplier 初值 1，炸弹/王炸各 ×2；
+	// handResult 仅在对局结束时写入（nil = 未结束，客户端据此判断「是否显示结算」）。
+	state["bombs"] = 0
+	state["rockets"] = 0
+	state["multiplier"] = 1
+	state["playCounts"] = make(map[string]int)
+	state["handResult"] = nil
 	state["turnStartedAt"] = time.Now().UTC().Unix()
 	if ruleMode == "laizi" {
 		universals := ratelRandomLaizi() // 癞子点（ratel Key 1..13）
@@ -71,7 +78,17 @@ func (e *Engine) initWithMode(players []map[string]interface{}, ruleMode string)
 
 func (e *Engine) ValidateMove(state map[string]interface{}, userID string, action string, payload json.RawMessage) (map[string]interface{}, error) {
 	// 惰性超时托管：轮到当前玩家但已超时，先自动为其执行一着，再处理本次请求。
+	beforeWinner, _ := state["winner"].(string)
 	state = e.applyLazyTimeout(state)
+	if winner, _ := state["winner"].(string); winner != "" {
+		// 1.9.6-A1：超时托管刚打出最后一手并结束对局 → 直接返回终局 state，
+		// 否则会继续用本次动作推进（结算被吞或误判回合）。
+		// 注意仅限「本次调用新产生的终局」；对局早已结束时的动作仍然拒绝。
+		if beforeWinner == "" {
+			return state, nil
+		}
+		return nil, util.ErrInvalidAction
+	}
 
 	phase, _ := state["phase"].(string)
 	currentPlayer, _ := state["currentPlayer"].(string)
@@ -100,7 +117,10 @@ func (e *Engine) ValidateMove(state map[string]interface{}, userID string, actio
 		}
 		bids[userID] = p.Score
 		newState["bids"] = bids
-		if p.Score > 0 {
+		// 1.9.6-A1（task-140）修复「低分覆盖地主」缺陷：只有严格高于当前最高叫分
+		// 才算抢到地主，1 分叫牌不再覆盖 3 分地主。叫分制里「抢地主」= 加叫，
+		// 不新增动作名，1.9.5 客户端（只发 bid + score 0..3）行为兼容。
+		if p.Score > stateInt(newState, "pendingScore") {
 			newState["landlord"] = userID
 			newState["pendingScore"] = p.Score
 		}
@@ -112,6 +132,7 @@ func (e *Engine) ValidateMove(state map[string]interface{}, userID string, actio
 				newState["phase"] = "bid"
 				newState["bids"] = make(map[string]int)
 				newState["landlord"] = ""
+				newState["pendingScore"] = 0
 				hands, bottom := e.deal(players)
 				newState["hands"] = hands
 				newState["bottomCards"] = bottom
@@ -119,21 +140,7 @@ func (e *Engine) ValidateMove(state map[string]interface{}, userID string, actio
 				newState["revealedBottomCards"] = []card{}
 				newState["currentPlayer"] = players[0]
 			} else {
-				// 地主收底牌，进入出牌阶段
-				hands := e.handsMap(newState)
-				bottom := e.bottomCards(newState)
-				hands[landlord] = append(hands[landlord], bottom...)
-				sort.Slice(hands[landlord], func(i, j int) bool { return hands[landlord][i].Rank < hands[landlord][j].Rank })
-				newState["hands"] = hands
-				// 1.9.4（task-119）：地主确定即「底牌翻明」——把这 3 张单独存到
-				// revealedBottomCards 供客户端渲染；内部 bottomCards 仍按原逻辑清空
-				// （服务端出牌/校验不依赖该字段）。
-				newState["revealedBottomCards"] = append([]card{}, bottom...)
-				newState["bottomCards"] = []card{}
-				newState["phase"] = "play"
-				newState["currentPlayer"] = landlord
-				newState["lastPlay"] = nil
-				newState["lastPlayOwner"] = ""
+				e.confirmLandlord(newState, landlord)
 			}
 		} else {
 			newState["currentPlayer"] = util.NextPlayer(players, userID)
@@ -209,8 +216,12 @@ func (e *Engine) ValidateMove(state map[string]interface{}, userID string, actio
 		newState["hands"] = hands
 		newState["lastPlay"] = p.Cards
 		newState["lastPlayOwner"] = userID
+		// 1.9.6-A1：权威记录炸弹/王炸次数、出牌次数与实时倍数。客户端 payload 里的
+		// 任何倍数声明都不读——倍数只认这里。
+		e.recordPlay(newState, userID, p.Cards, sells)
 		if len(newHands) == 0 {
 			newState["winner"] = userID
+			e.finishHand(newState) // 写入权威结算 handResult（幂等）
 			newState["turnStartedAt"] = time.Now().UTC().Unix()
 			return newState, nil
 		}
@@ -221,6 +232,23 @@ func (e *Engine) ValidateMove(state map[string]interface{}, userID string, actio
 	default:
 		return nil, util.ErrInvalidAction
 	}
+}
+
+// confirmLandlord 地主确定：收底牌并翻明、进入 play 阶段、重置出牌上下文。
+// 1.9.4（task-119）：翻明底牌单独存 revealedBottomCards 供客户端渲染；内部
+// bottomCards 仍按原逻辑清空（服务端出牌/校验不依赖该字段）。
+func (e *Engine) confirmLandlord(state map[string]interface{}, landlord string) {
+	hands := e.handsMap(state)
+	bottom := e.bottomCards(state)
+	hands[landlord] = append(hands[landlord], bottom...)
+	sort.Slice(hands[landlord], func(i, j int) bool { return hands[landlord][i].Rank < hands[landlord][j].Rank })
+	state["hands"] = hands
+	state["revealedBottomCards"] = append([]card{}, bottom...)
+	state["bottomCards"] = []card{}
+	state["phase"] = "play"
+	state["currentPlayer"] = landlord
+	state["lastPlay"] = nil
+	state["lastPlayOwner"] = ""
 }
 
 func (e *Engine) IsGameOver(state map[string]interface{}) (winnerID string, draw bool) {
@@ -242,6 +270,7 @@ func (e *Engine) SpectatorState(state map[string]interface{}) map[string]interfa
 	}
 	delete(masked, "hands")
 	masked["handCounts"] = handCounts
+	maskBottomCards(masked)
 	return masked
 }
 
@@ -263,7 +292,34 @@ func (e *Engine) PlayerState(state map[string]interface{}, userID string) map[st
 		masked["hands"] = map[string][]card{userID: hand}
 	}
 	masked["handCounts"] = handCounts
+	maskBottomCards(masked)
 	return masked
+}
+
+// maskBottomCards 在底牌尚未翻明（revealedBottomCards 为空）时抹掉 bottomCards 的牌面，
+// 但保留张数——客户端据此渲染「有 3 张底牌」的牌背占位。
+// 1.9.6-A1：此前叫分阶段三家都能从 getState 直接读到 3 张底牌（M14 视角泄露同类问题）。
+func maskBottomCards(masked map[string]interface{}) {
+	if cardsLen(masked["revealedBottomCards"]) > 0 {
+		return
+	}
+	n := cardsLen(masked["bottomCards"])
+	if n == 0 {
+		return
+	}
+	masked["bottomCards"] = make([]card, n)
+}
+
+// cardsLen 兼容内存态（[]card）与 JSON 往返态（[]interface{}）的牌数组长度。
+func cardsLen(v interface{}) int {
+	switch t := v.(type) {
+	case []card:
+		return len(t)
+	case []interface{}:
+		return len(t)
+	default:
+		return 0
+	}
 }
 
 // ===== ratel 适配层 =====
@@ -345,10 +401,13 @@ func (e *Engine) TickTimeout(state map[string]interface{}) (map[string]interface
 	return e.applyTimeoutAction(state), true
 }
 
-// isTimedOut 判断是否已进入出牌阶段且当前玩家超时。
+// isTimedOut 判断是否已进入出牌/叫分阶段且当前玩家超时（对局已结束则不再托管）。
 func (e *Engine) isTimedOut(state map[string]interface{}) bool {
 	phase, _ := state["phase"].(string)
-	if phase != "play" {
+	if phase != "play" && phase != "bid" {
+		return false
+	}
+	if winner, _ := state["winner"].(string); winner != "" {
 		return false
 	}
 	startedAt, _ := state["turnStartedAt"].(int64)
@@ -382,6 +441,11 @@ func (e *Engine) applyTimeoutAction(state map[string]interface{}) map[string]int
 	lastOwner, _ := newState["lastPlayOwner"].(string)
 	players := util.GetStringSlice(newState, "players")
 
+	// 1.9.6-A1（task-140）：叫分阶段超时托管 = 自动「不叫」，避免挂机卡在 bid 阶段。
+	if phase, _ := newState["phase"].(string); phase == "bid" {
+		return e.applyBidTimeout(newState)
+	}
+
 	if lastOwner != "" && lastOwner != current {
 		// 可不出：自动 pass
 		newState["currentPlayer"] = util.NextPlayer(players, current)
@@ -410,8 +474,45 @@ func (e *Engine) applyTimeoutAction(state map[string]interface{}) map[string]int
 	newState["hands"] = hands
 	newState["lastPlay"] = playCards
 	newState["lastPlayOwner"] = current
+	// 1.9.6-A1：托管出牌同样计入炸弹/王炸与出牌次数，保证结算口径一致。
+	e.recordPlay(newState, current, playCards, sells)
 	if len(hands[current]) == 0 {
 		newState["winner"] = current
+		e.finishHand(newState)
+	} else {
+		newState["currentPlayer"] = util.NextPlayer(players, current)
+	}
+	newState["turnStartedAt"] = time.Now().UTC().Unix()
+	return newState
+}
+
+// applyBidTimeout 叫分阶段超时托管：当前玩家自动「不叫」并推进；三人叫完仍无人
+// 叫分则重发牌重开（与原「无人叫分」分支口径一致）。
+// 1.9.6-A1（task-140）：此前 isTimedOut 只覆盖 play 阶段，挂机玩家会让叫分永久卡死。
+func (e *Engine) applyBidTimeout(state map[string]interface{}) map[string]interface{} {
+	newState := util.ShallowCopy(state)
+	players := util.GetStringSlice(newState, "players")
+	current, _ := newState["currentPlayer"].(string)
+	bids := e.bidsMap(newState)
+	if _, acted := bids[current]; !acted && current != "" {
+		bids[current] = ruleBidPass
+		newState["bids"] = bids
+	}
+	if len(bids) >= len(players) {
+		landlord, _ := newState["landlord"].(string)
+		if landlord == "" {
+			newState["phase"] = "bid"
+			newState["bids"] = make(map[string]int)
+			newState["landlord"] = ""
+			newState["pendingScore"] = 0
+			hands, bottom := e.deal(players)
+			newState["hands"] = hands
+			newState["bottomCards"] = bottom
+			newState["revealedBottomCards"] = []card{}
+			newState["currentPlayer"] = players[0]
+		} else {
+			e.confirmLandlord(newState, landlord)
+		}
 	} else {
 		newState["currentPlayer"] = util.NextPlayer(players, current)
 	}

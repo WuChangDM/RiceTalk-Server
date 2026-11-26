@@ -65,7 +65,6 @@ func AllModels() []interface{} {
 		&model.SecurityQuestion{},
 		&model.PasswordResetToken{},
 		&model.VoiceRecording{},
-		&model.E2EEKey{},
 		&model.NeteaseAuth{},
 		&model.Bot{},
 		&model.RemoteAssistSession{}, // T49: 远程协助会话

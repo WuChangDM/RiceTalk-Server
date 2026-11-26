@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"ridgericetalk/internal/config"
 	"ridgericetalk/tests/testutil"
@@ -123,8 +122,9 @@ func TestStartFullFlowWithTrueBinary(t *testing.T) {
 		t.Errorf("expected manager to be started")
 	}
 
-	// Give the watchdog a moment to run a health check.
-	time.Sleep(100 * time.Millisecond)
+	// 等 watchdog 观察到子进程退出（/usr/bin/true 启动后立即退出），替代固定
+	// 100ms 睡眠：条件一旦成立即继续，慢机器上也不会因睡眠不足而漏掉 watchdog 的执行。
+	waitForCond(t, func() bool { return processExited(m) }, "watchdog should observe process exit")
 
 	m.Stop()
 	if m.started {

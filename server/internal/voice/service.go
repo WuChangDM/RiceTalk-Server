@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/livekit/protocol/auth"
@@ -14,7 +16,6 @@ import (
 	lksdk "github.com/livekit/server-sdk-go/v2"
 	"gorm.io/gorm"
 
-	"ridgericetalk/core/crypto"
 	"ridgericetalk/core/errors"
 	"ridgericetalk/core/idgen"
 	"ridgericetalk/internal/config"
@@ -42,6 +43,22 @@ type Service struct {
 	voiceRoomRepo        repositories.VoiceRoomRepository
 	voiceParticipantRepo repositories.VoiceParticipantRepository
 	sfx                  SfxTrigger
+	// roomDeleter 是 LiveKit 删除房间能力的注入口（测试用 fake）；为 nil 时
+	// CleanupDeletedChannel 回落到 roomClient，二者都为 nil 则跳过清理。
+	roomDeleter RoomDeleter
+	// lkRoomSvc 是视频码率巡检（T-P3C-04 videocap.go）的 LiveKit 能力面：
+	// NewService 时注入 roomClient，测试注入 fake；nil 时巡检静默跳过。
+	lkRoomSvc RoomService
+	// removeShareParticipant 是来源策略抢占（T-P3C-05）的移除参与者 seam：
+	// NewService 时由 roomClient 装配，测试注入 fake 记录调用；nil 时跳过 RPC。
+	removeShareParticipant func(ctx context.Context, room, identity string)
+	// statsMu/roomStats 是房间媒体统计快照表（T-P3C-06 mediastats.go，进程内非持久化）。
+	statsMu   sync.RWMutex
+	roomStats map[string]*RoomMediaStat
+	// restrictedMu/restrictedPublishers 记录巡检自己剥夺过 SCREEN_SHARE 的
+	// 参与者（room -> identities），用于超限回落后的精准恢复。
+	restrictedMu         sync.Mutex
+	restrictedPublishers map[string]map[string]bool
 }
 
 // SetSfxTrigger injects the sfx trigger (called once during app wiring).
@@ -56,13 +73,31 @@ func NewService(db *gorm.DB, cfg *config.Config, hub *realtime.Hub) *Service {
 		hub:                  hub,
 		voiceRoomRepo:        gormrepo.NewGormVoiceRoomRepository(db),
 		voiceParticipantRepo: gormrepo.NewGormVoiceParticipantRepository(db),
+		restrictedPublishers: make(map[string]map[string]bool),
+		roomStats:           make(map[string]*RoomMediaStat),
 	}
 	// Initialize LiveKit service clients if configured
 	if cfg.LiveKitURL != "" && cfg.LiveKitAPIKey != "" && cfg.LiveKitAPISecret != "" {
 		s.roomClient = lksdk.NewRoomServiceClient(cfg.LiveKitURL, cfg.LiveKitAPIKey, cfg.LiveKitAPISecret)
 		s.egressClient = lksdk.NewEgressClient(cfg.LiveKitURL, cfg.LiveKitAPIKey, cfg.LiveKitAPISecret)
 	}
+	s.injectRoomService() // T-P3C-04：roomClient 非 nil 时注入巡检能力面
+	s.injectShareRemover()
 	return s
+}
+
+// injectShareRemover 装配期注入来源策略抢占用 RemoveParticipant 闭包
+// （roomClient 非 nil 时以其为底；测试直接赋 removeShareParticipant）。
+func (s *Service) injectShareRemover() {
+	if s.roomClient == nil {
+		return
+	}
+	s.removeShareParticipant = func(ctx context.Context, room, identity string) {
+		_, _ = s.roomClient.RemoveParticipant(ctx, &livekit.RoomParticipantIdentity{
+			Room:     room,
+			Identity: identity,
+		})
+	}
 }
 
 // NewServiceWithRepos creates a new voice service with the given repositories.
@@ -73,6 +108,8 @@ func NewServiceWithRepos(db *gorm.DB, cfg *config.Config, hub *realtime.Hub, voi
 		hub:                  hub,
 		voiceRoomRepo:        voiceRoomRepo,
 		voiceParticipantRepo: voiceParticipantRepo,
+		restrictedPublishers: make(map[string]map[string]bool),
+		roomStats:           make(map[string]*RoomMediaStat),
 	}
 	if voiceRoomRepo == nil {
 		s.voiceRoomRepo = gormrepo.NewGormVoiceRoomRepository(db)
@@ -92,7 +129,6 @@ func (s *Service) GetStatus() map[string]interface{} {
 	return map[string]interface{}{
 		"status":      "ready",
 		"livekit_url": s.cfg.LiveKitURLForClient(),
-		"e2ee":        s.cfg.LiveKitE2EEEnabled,
 	}
 }
 
@@ -149,7 +185,6 @@ func (s *Service) findOrCreateVoiceRoom(roomID string) (*model.VoiceRoom, error)
 			SpaceID:       channel.SpaceID,
 			BindChannelID: &bind,
 			LiveKitRoom:   roomName(roomID),
-			E2EEEnabled:   s.cfg.LiveKitE2EEEnabled,
 			Quality:       quality,
 		}
 		if err := s.db.Create(&room).Error; err != nil {
@@ -173,6 +208,10 @@ func (s *Service) GenerateToken(userID, username, role, roomID string) (string, 
 // 虚身份加入房间，与 renderer 主身份共存）。identity 为空时退化为 userID（现状行为）。
 // userID 始终是真实用户 ID：空间成员校验、越权校验都以它为准，identity 只影响
 // 签进 token 的 identity 字段。
+//
+// Deprecated（T-P42-02）：屏幕共享发布已并入 NAE 语音会话（客户端 native-voice:share*
+// 命令通道，共享轨挂 {uid}:voice-native 会话身份），不再请求 {uid}:share 独立 token。
+// 本方法与 {uid}:share 相关分支为兼容期旧客户端保留一版，下一版本随虚身份一并移除。
 func (s *Service) GenerateTokenWithIdentity(userID, username, role, roomID, identity string) (string, error) {
 	// 诊断日志：确认共享双轨虚身份 token 请求是否带上 identity（排查连接重建）
 	if identity != "" {
@@ -190,6 +229,14 @@ func (s *Service) GenerateTokenWithIdentity(userID, username, role, roomID, iden
 		return "", err
 	}
 
+	// T-P3C-05：来源策略拦截——screen_first/game_first 且房间已有活跃共享时，
+	// 后进者的 :share 虚身份 token 拒发（普通身份不受影响）。
+	if identity == userID+ShareIdentitySuffix {
+		if err := s.enforceShareSourcePolicy(room.ID, identity); err != nil {
+			return "", err
+		}
+	}
+
 	// Verify user is a member of the space (OWNER and ADMIN are always allowed).
 	if role != "OWNER" && role != "ADMIN" {
 		var memberCount int64
@@ -205,6 +252,9 @@ func (s *Service) GenerateTokenWithIdentity(userID, username, role, roomID, iden
 	if quality == "" {
 		quality = "standard"
 	}
+
+	// T-P3C-03：房间级视频码率上限与来源策略（metadata 告知通道+共享虚身份发布源收紧）。
+	capKbps, enforced, policy := s.resolveVideoCap()
 
 	lkRoom := room.LiveKitRoom
 	if lkRoom == "" {
@@ -225,26 +275,41 @@ func (s *Service) GenerateTokenWithIdentity(userID, username, role, roomID, iden
 	}
 
 	at := auth.NewAccessToken(s.cfg.LiveKitAPIKey, s.cfg.LiveKitAPISecret)
-	metadataMap := map[string]string{"voice_quality": quality}
-	// L13: 在 metadata 中标记 E2EE 启用状态，客户端据此决定是否启用 E2EE。
-	// DES-20261006-01 §二：口令房（零知识模式）同样写 e2ee_enabled=true——
-	// 客户端据此走 prepareE2ee，再经 GET e2ee/key 的 mode=passphrase 分支进入口令流程。
-	// 因此口令房不依赖全局开关 RRT_LIVEKIT_E2EE_ENABLED，按房间独立生效。
-	if s.cfg.LiveKitE2EEEnabled || room.E2EEPassphraseEnabled {
+	metadataMap := map[string]string{
+		"voice_quality":       quality,
+		"video_max_kbps":      strconv.Itoa(capKbps),
+		"video_source_policy": policy,
+	}
+	if enforced {
+		metadataMap["video_cap_enforced"] = "true"
+	}
+	// T-P42-05（DES-20261124-01）：口令房在 token metadata 标记 e2ee_passphrase，
+	// 客户端据此前置口令弹窗并派生 E2EE 密钥（NAE 原生全轨加密）。
+	// 仅按房间生效，无全局开关（2.2.0 的 LiveKitE2EEEnabled 配置项不恢复）。
+	if room.E2EEPassphraseEnabled {
 		metadataMap["e2ee_enabled"] = "true"
 	}
 	metadata, _ := json.Marshal(metadataMap)
+	grant := &auth.VideoGrant{
+		RoomJoin:       true,
+		Room:           lkRoom,
+		CanPublish:     boolPtr(true),
+		CanSubscribe:   boolPtr(true),
+		CanPublishData: boolPtr(true),
+	}
+	// T-P3C-03：屏幕共享虚身份收紧发布源（SCREEN_SHARE/SCREEN_SHARE_AUDIO）——
+	// enforced 时共享端只能发共享类轨；常规身份（语音/文本）不设限（P3-c 只治视频）。
+	if enforced && (identity == userID+ShareIdentitySuffix) {
+		grant.SetCanPublishSources([]livekit.TrackSource{
+			livekit.TrackSource_SCREEN_SHARE,
+			livekit.TrackSource_SCREEN_SHARE_AUDIO,
+		})
+	}
 	at.SetIdentity(identity).
 		SetName(tokenName).
 		SetValidFor(8 * time.Minute).
 		SetMetadata(string(metadata)).
-		SetVideoGrant(&auth.VideoGrant{
-			RoomJoin:       true,
-			Room:           lkRoom,
-			CanPublish:     boolPtr(true),
-			CanSubscribe:   boolPtr(true),
-			CanPublishData: boolPtr(true),
-		})
+		SetVideoGrant(grant)
 
 	tokenString, err := at.ToJWT()
 	if err != nil {
@@ -255,9 +320,6 @@ func (s *Service) GenerateTokenWithIdentity(userID, username, role, roomID, iden
 	// (the LiveKit token has already been generated) but we log it so
 	// operators can detect persistent DB issues.
 	room.LiveKitRoom = lkRoom
-	// E2EEEnabled 是房间级「已加密」标记（录音守卫等据此拒绝）：口令房同样是加密房。
-	// 口令清除后本式自动把该标记还原为全局开关值，无需额外清理逻辑。
-	room.E2EEEnabled = s.cfg.LiveKitE2EEEnabled || room.E2EEPassphraseEnabled
 	if err := s.db.Save(room).Error; err != nil {
 		return "", errors.New(errors.VOICE_SERVICE_UNAVAILABLE, "failed to record voice room: "+err.Error())
 	}
@@ -269,7 +331,25 @@ func boolPtr(b bool) *bool {
 	return &b
 }
 
+// resolveVideoCap 读房间级视频码率上限（T-P3C-03）：直接读 AdminConfig 单行
+// （voice 包不经 admin 包，避免循环依赖）；无行/查询失败回落 config 侧值。
+// 返回 (capKbps, enforced, policy)。
+// T-P3C-04 修正：有行即用行值——0=不限是 T-P3C-02 定义的合法显式值，admin 面
+// 设 0 后 token/巡检都应按不限执行；原 `cap > 0` 附加判断会把显式 0 误回落
+// 到 env 侧值，令「不限」永远无法生效。
+func (s *Service) resolveVideoCap() (int, bool, string) {
+	var ac model.AdminConfig
+	if err := s.db.First(&ac).Error; err == nil {
+		return ac.VideoMaxBitrateKbps, ac.VideoCapEnforced, ac.VideoSourcePolicy
+	}
+	return s.cfg.VideoMaxBitrateKbps, s.cfg.VideoCapEnforced, s.cfg.VideoSourcePolicy
+}
+
 // ShareIdentitySuffix 是屏幕共享虚身份的固定后缀：{uid}:share。
+//
+// Deprecated（T-P42-02）：客户端共享发布已并入 NAE 会话（共享轨挂 {uid}:voice-native
+// 会话身份），不再使用 {uid}:share 独立身份。本常量与相关分支为兼容期旧客户端保留
+// 一版，下一版本移除。
 const ShareIdentitySuffix = ":share"
 
 // VoiceIdentitySuffix 是原生语音发布虚身份的固定后缀：{uid}:voice-native。
@@ -278,14 +358,24 @@ const ShareIdentitySuffix = ":share"
 // 复用主 token 主连接）。与 :share 同权限模型：归属校验以 userID 为准。
 const VoiceIdentitySuffix = ":voice-native"
 
+// ReservedNativeAudioIdentitySuffix 预留给 M2 的原生音频专用身份后缀（{uid}:nae）。
+// 当前服务端不签发该身份，但 webhook 侧已按虚身份过滤，避免将来接入时在成员列表
+// 里冒出「查不到用户」的幽灵成员。
+//
+// Deprecated（T-P42-03）：身份收口确认 `{uid}:nae` 从未签发（NAE 实际身份链为
+// `{uid}:voice-native`，token JWT 承载），webhook 虚身份过滤已随本卡移除该后缀；
+// 常量仅为兼容期旧代码引用保留，下一版本删除。
+const ReservedNativeAudioIdentitySuffix = ":nae"
+
 // validateVirtualIdentity 校验虚身份格式与归属：仅允许真实身份本身，或该用户
 // 自己的 {uid}:share / {uid}:voice-native 虚身份，其余一律拒绝（防止冒用他人
-// 虚身份进房）。
+// 虚身份进房）。{uid}:share 分支已 Deprecated（T-P42-02 共享并入 NAE 会话），
+// 为兼容期旧客户端保留。
 func validateVirtualIdentity(identity, userID string) error {
 	if identity == userID {
 		return nil
 	}
-	if identity == userID+ShareIdentitySuffix {
+	if identity == userID+ShareIdentitySuffix { //nolint:staticcheck // SA1019 兼容期旧客户端
 		return nil
 	}
 	if identity == userID+VoiceIdentitySuffix {
@@ -297,6 +387,9 @@ func validateVirtualIdentity(identity, userID string) error {
 // shareVirtualKicker 返回踢出该房间 :share 虚身份连接的闭包；roomClient 不可用
 // 时返回 nil。LeaveVoice/KickParticipant/CleanupParticipant 级联结束共享时调用，
 // 防止原生模块的独立 LiveKit 连接悬挂在房间里。
+//
+// Deprecated（T-P42-02）：共享发布已并入 NAE 会话（{uid}:voice-native 同一连接），
+// 不再有 :share 独立连接需要踢出。本函数为兼容期旧客户端保留一版，下一版本移除。
 func (s *Service) shareVirtualKicker(roomID string) func(userID string) {
 	if s.roomClient == nil {
 		return nil
@@ -705,65 +798,91 @@ func (s *Service) getParticipantAudioTrackSIDs(ctx context.Context, roomName, id
 }
 
 // MuteParticipant force mutes/unmutes a user (DB + LiveKit)
-func (s *Service) MuteParticipant(userID, roomID string, muted bool) error {
+//
+// 返回 livekitSynced 表示 LiveKit 侧是否确认同步成功：DB 是真相源，LiveKit
+// 失败不回滚（音频轨由客户端自行恢复/重连兜底），但管理端需要知道这次操作
+// 「只改了一半」，所以把结果透出给调用方而不是静默吞掉（审计 H7）。
+func (s *Service) MuteParticipant(ctx context.Context, userID, roomID string, muted bool) (bool, error) {
 	room, err := s.getVoiceRoomByID(roomID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Update DB first (source of truth) — 仅更新活跃参与者
-	if err := s.db.Model(&model.VoiceParticipant{}).
+	res := s.db.Model(&model.VoiceParticipant{}).
 		Where("room_id = ? AND user_id = ? AND left_at IS NULL", room.ID, userID).
-		Update("is_muted", muted).Error; err != nil {
-		return err
+		Update("is_muted", muted)
+	if res.Error != nil {
+		return false, errors.ErrInternal
+	}
+	// RowsAffected==0 说明目标用户不在该房间（已离开/从未加入/被踢）：
+	// 不能返回成功，否则管理端会以为已静音一个不在场的用户（审计 H7）。
+	if res.RowsAffected == 0 {
+		return false, errors.New(errors.VOICE_PARTICIPANT_NOT_FOUND, "participant is not in the voice room")
 	}
 	// Call LiveKit to actually mute/unmute audio tracks (best effort)
-	if s.roomClient != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		sids, err := s.getParticipantAudioTrackSIDs(ctx, room.LiveKitRoom, userID)
-		if err == nil {
-			for _, sid := range sids {
-				_, _ = s.roomClient.MutePublishedTrack(ctx, &livekit.MuteRoomTrackRequest{
-					Room:     room.LiveKitRoom,
-					TrackSid: sid,
-					Muted:    muted,
-				})
-			}
+	if s.roomClient == nil {
+		return true, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, livekitCallTimeout)
+	defer cancel()
+	sids, err := s.getParticipantAudioTrackSIDs(callCtx, room.LiveKitRoom, userID)
+	if err != nil {
+		log.Printf("[voice] 静音 %s 时查询 LiveKit 音频轨失败 room=%s: %v", userID, room.LiveKitRoom, err)
+		return false, nil
+	}
+	synced := true
+	for _, sid := range sids {
+		if _, err := s.roomClient.MutePublishedTrack(callCtx, &livekit.MuteRoomTrackRequest{
+			Room:     room.LiveKitRoom,
+			TrackSid: sid,
+			Muted:    muted,
+		}); err != nil {
+			log.Printf("[voice] 静音 %s 时 LiveKit 静音音轨失败 room=%s track=%s: %v", userID, room.LiveKitRoom, sid, err)
+			synced = false
 		}
 	}
-	return nil
+	return synced, nil
 }
 
 // KickParticipant removes a user from a voice room (DB + LiveKit)
-func (s *Service) KickParticipant(userID, roomID string) error {
+//
+// 与 MuteParticipant 同一口径：DB 为准、RowsAffected==0 → 404、LiveKit 结果
+// 通过 livekitSynced 透出。LiveKit 的 RemoveParticipant 带一次有界重试。
+func (s *Service) KickParticipant(ctx context.Context, userID, roomID string) (bool, error) {
 	room, err := s.getVoiceRoomByID(roomID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// 软删除：记录离开时间和原因
 	now := time.Now().UTC()
-	if err := s.db.Model(&model.VoiceParticipant{}).
+	res := s.db.Model(&model.VoiceParticipant{}).
 		Where("room_id = ? AND user_id = ? AND left_at IS NULL", room.ID, userID).
 		Updates(map[string]interface{}{
 			"left_at":           &now,
 			"disconnect_reason": "kicked",
-		}).Error; err != nil {
-		return err
+		})
+	if res.Error != nil {
+		return false, errors.ErrInternal
+	}
+	if res.RowsAffected == 0 {
+		return false, errors.New(errors.VOICE_PARTICIPANT_NOT_FOUND, "participant is not in the voice room")
 	}
 	// 级联结束该用户在此房间的活跃屏幕共享（被踢则共享终止）
 	endActiveScreenShares(s.db, s.hub, userID, room.ID, "kicked", s.shareVirtualKicker(room.ID))
-	// Call LiveKit to remove participant (best effort)
+	// Call LiveKit to remove participant (best effort, 有界重试)
+	synced := true
 	if s.roomClient != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = s.roomClient.RemoveParticipant(ctx, &livekit.RoomParticipantIdentity{
-			Room:     room.LiveKitRoom,
-			Identity: userID,
-		})
+		if err := s.removeParticipantFromLiveKit(ctx, room.LiveKitRoom, userID); err != nil {
+			log.Printf("[voice] 踢出 %s 后 LiveKit 移除参与者失败 room=%s: %v", userID, room.LiveKitRoom, err)
+			synced = false
+		}
 	}
 	// 定向推给被踢者本人（其可能已退订频道，收不到房间广播的成员快照）
 	s.BroadcastParticipantsListToUser(userID, room.ID)
-	return nil
+	return synced, nil
 }
 
 // StartRecording creates a recording record and starts LiveKit Egress
@@ -772,13 +891,10 @@ func (s *Service) StartRecording(userID, roomID string) (*model.VoiceRecording, 
 	if err != nil {
 		return nil, err
 	}
-
-	// DES-2026-0912-06 §4.6：E2EE 房间的加密轨在 Egress 侧无法解密
+	// T-P42-05（DES-20261124-01）：加密房间的轨在 Egress 侧无法解密
 	// （egress 参与者拿不到客户端密钥），录出来必然是噪声/黑屏。
 	// 与其产出坏录像，不如明确拒绝并给出原因。
-	// DES-20261006-01 §二：口令房（E2EEPassphraseEnabled）同样禁止录音——
-	// 密钥由各成员口令在本端派生，Egress 更不可能拿到。
-	if room.E2EEEnabled || room.E2EEPassphraseEnabled {
+	if room.E2EEPassphraseEnabled {
 		return nil, errors.New(
 			errors.VOICE_E2EE_RECORDING_UNSUPPORTED,
 			"room "+room.ID+" has end-to-end encryption enabled, recording is not supported",
@@ -879,28 +995,30 @@ func (s *Service) GetRecordings(roomID string) ([]model.VoiceRecording, error) {
 	return recordings, nil
 }
 
-// ===== E2EE 密钥/口令（一期 server 模式 + 二期 passphrase 零知识模式） =====
+// ===================== E2EE（T-P42-05 / DES-20261124-01，passphrase-only 恢复版） =====================
+//
+// 语义变化（相对 2.1.0 旧实现，git a0cbd4c^）：
+//   - 仅恢复 passphrase（房间口令零知识）模式：服务端只保管 magic 校验 blob，
+//     不存/不下发任何密钥本体（E2EEModeServer 与 model.E2EEKey 不恢复，000050 已物理清理）；
+//   - 客户端用口令在本端派生密钥（PBKDF2 210000 轮）喂 NAE 原生全轨加密，
+//     RoomOptions.encryption 由 Rust 侧装配，服务端只负责「房间是否口令房」的状态与 blob 存取；
+//   - rotate 接口一期专用，不恢复。
 
-// E2EE key 两种下发模式的取值（GET /voice/e2ee/key 响应里的 mode 字段）。
 const (
-	// E2EEModeServer：一期服务端分发模式——服务端生成并保管（加密落库）随机密钥，
-	// 成员经本端点取回 hex key 喂 LiveKit ExternalE2EEKeyProvider。
-	E2EEModeServer = "server"
-	// E2EEModePassphrase：二期房间口令零知识模式——服务端只回 magic 校验 blob，
+	// E2EEModePassphrase：房间口令零知识模式——服务端只回 magic 校验 blob，
 	// 密钥由各成员在本端用口令派生，服务端接触不到口令与密钥。
 	E2EEModePassphrase = "passphrase"
 )
 
-// E2EEKeyInfo 是 GET /voice/e2ee/key 的服务层结果（按 Mode 二选一填充）。
+// E2EEKeyInfo 是 GET /voice/e2ee/key 的服务层结果（passphrase-only：只填 Magic）。
 type E2EEKeyInfo struct {
 	Mode  string `json:"mode"`
-	Key   string `json:"key,omitempty"`
 	Magic string `json:"magic,omitempty"`
 }
 
 // magic blob 约束：base64(12B salt || AES-GCM 密文)。
 // 密文 = 17B 固定明文 "RRT-E2EE-MAGIC-V1" + 16B GCM tag，理论 45B/60 字符，
-// 上限放宽到 4KB（任务约束），防御异常超大 payload 落库。
+// 上限放宽到 4KB（防御异常超大 payload 落库）。
 const (
 	e2eeMagicMaxBase64Len = 4096
 	e2eeMagicMinRawLen    = 12 + 16 // salt12 + GCM tag（不带明文的理论下限）
@@ -932,13 +1050,11 @@ func validateE2EEMagicBlob(blob string) error {
 	return nil
 }
 
-// GetE2EEKey returns the E2EE material for a room, mode-dispatched:
-//   - 口令房（E2EEPassphraseEnabled 且已存 magic）：mode=passphrase，只回 magic
-//     校验 blob，绝不返回密钥本体（零知识边界：服务端不持有也不下发密钥）；
-//   - 其余（含口令字段异常丢失的兜底）：mode=server，走一期逻辑——密钥不存在则
-//     生成并加密落库后下发。
-//
-// 密钥在存储时使用 AES-256 加密，返回给客户端的是解密后的原始字节。
+// GetE2EEKey returns the E2EE material for a room (passphrase-only).
+// 口令房（E2EEPassphraseEnabled 且已存 magic）只回 magic 校验 blob，
+// 绝不返回密钥本体（零知识边界：服务端不持有也不下发密钥）。
+// 非口令房/口令字段异常丢失的兜底：mode=passphrase 且 magic 为空，
+// 客户端按「未启用 E2EE」处理（明文房），不再回落任何服务端分发模式。
 func (s *Service) GetE2EEKey(roomID, userID string) (*E2EEKeyInfo, error) {
 	room, err := s.getVoiceRoomByID(roomID)
 	if err != nil {
@@ -954,70 +1070,16 @@ func (s *Service) GetE2EEKey(roomID, userID string) (*E2EEKeyInfo, error) {
 		return nil, errors.ErrForbidden
 	}
 
-	// 二期：口令房只回 magic 校验 blob。magic 为空视为状态异常，兜底走 server 模式
-	//（该房的一期密钥本就受空间成员权限保护，不构成越权泄露）。
 	if room.E2EEPassphraseEnabled && room.E2EEMagic != "" {
 		return &E2EEKeyInfo{Mode: E2EEModePassphrase, Magic: room.E2EEMagic}, nil
 	}
-
-	// Find or create key
-	var key model.E2EEKey
-	if err := s.db.Where("room_id = ?", roomID).First(&key).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			// Generate new key
-			keyBytes, err := crypto.RandomToken(32)
-			if err != nil {
-				return nil, errors.ErrInternal
-			}
-			// Encrypt key with JWTSecret before storage
-			encryptedKey, err := crypto.EncryptAES(keyBytes, s.cfg.JWTSecret)
-			if err != nil {
-				return nil, errors.ErrInternal
-			}
-			key = model.E2EEKey{
-				ID:       idgen.GenerateID(idgen.PrefixSession),
-				RoomID:   roomID,
-				KeyBytes: encryptedKey,
-			}
-			if err := s.db.Create(&key).Error; err != nil {
-				return nil, errors.ErrInternal
-			}
-			return &E2EEKeyInfo{Mode: E2EEModeServer, Key: keyBytes}, nil
-		}
-		return nil, errors.ErrInternal
-	}
-
-	// Decrypt existing key
-	decryptedKey, err := crypto.DecryptAES(key.KeyBytes, s.cfg.JWTSecret)
-	if err != nil {
-		return nil, errors.ErrInternal
-	}
-	return &E2EEKeyInfo{Mode: E2EEModeServer, Key: decryptedKey}, nil
+	// 明文房：mode=passphrase + 空 magic（客户端据此走明文路径）。
+	return &E2EEKeyInfo{Mode: E2EEModePassphrase}, nil
 }
 
-// E2EEKeyMode 返回 GetE2EEKey 将会采用的响应模式（只读房间元数据，不读取也不生成密钥本体）。
-//
-// 供 handler 在「取密钥之前」决定是否需要频道可见性闸门（R-04）：
-//   - server 模式：本次响应会下发密钥本体 → 必须先做频道权限校验；
-//   - passphrase 模式（二期口令/零知识，客户端自持密钥，服务端只回 magic 校验 blob）：
-//     不依赖服务端下发密钥，保持既有可用性，不因频道可见性把口令人锁在门外。
-//
-// 这样既不改变原有模式判定顺序，也保证 403 分支不会读库取 key。
-func (s *Service) E2EEKeyMode(roomID string) (string, error) {
-	room, err := s.getVoiceRoomByID(roomID)
-	if err != nil {
-		return "", err
-	}
-	if room.E2EEPassphraseEnabled && room.E2EEMagic != "" {
-		return E2EEModePassphrase, nil
-	}
-	return E2EEModeServer, nil
-}
-
-// SetE2EEPassphrase 设置/清除房间口令（DES-20261006-01 §二，PUT /voice/e2ee/passphrase）。
+// SetE2EEPassphrase 设置/清除房间口令（PUT /voice/e2ee/passphrase）。
 //   - magic 非 nil 且非空 = 启用口令模式：校验 blob 后落库（只存密文，口令不出端）；
-//   - magic 为 nil 或空 = 清除：房间退回一期服务端分发模式（一期 E2EEKey 行未动，
-//     成员可无缝取回原密钥）。
+//   - magic 为 nil 或空 = 清除：房间回明文（成员下次入房不再要求口令）。
 //
 // 权限由路由层 middleware.RequireAdmin() 把关（与频道设置写接口一致）。
 func (s *Service) SetE2EEPassphrase(roomID string, magic *string) error {
@@ -1038,36 +1100,6 @@ func (s *Service) SetE2EEPassphrase(roomID string, magic *string) error {
 	}
 
 	if err := s.db.Save(room).Error; err != nil {
-		return errors.ErrInternal
-	}
-	return nil
-}
-
-// RotateE2EEKey generates a new E2EE key for a room, invalidating the old one.
-// 删除旧密钥后立即生成新密钥，避免密钥空窗期
-func (s *Service) RotateE2EEKey(roomID string) error {
-	if _, err := s.getVoiceRoomByID(roomID); err != nil {
-		return err
-	}
-	// Delete old key
-	if err := s.db.Where("room_id = ?", roomID).Delete(&model.E2EEKey{}).Error; err != nil {
-		return errors.ErrInternal
-	}
-	// Generate new key immediately
-	keyBytes, err := crypto.RandomToken(32)
-	if err != nil {
-		return errors.ErrInternal
-	}
-	encryptedKey, err := crypto.EncryptAES(keyBytes, s.cfg.JWTSecret)
-	if err != nil {
-		return errors.ErrInternal
-	}
-	newKey := &model.E2EEKey{
-		ID:       idgen.GenerateID(idgen.PrefixSession),
-		RoomID:   roomID,
-		KeyBytes: encryptedKey,
-	}
-	if err := s.db.Create(newKey).Error; err != nil {
 		return errors.ErrInternal
 	}
 	return nil

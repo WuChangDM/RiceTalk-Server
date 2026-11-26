@@ -46,6 +46,85 @@ func TestDefaultConfig(t *testing.T) {
 	}
 }
 
+// T-P3C-01：媒体治理三字段的 env 覆盖与默认值（t.Setenv 自动清理，不污染其他用例）。
+func TestLoad_VideoCapEnvOverrides(t *testing.T) {
+	t.Run("默认值", func(t *testing.T) {
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.VideoMaxBitrateKbps != 6000 {
+			t.Errorf("VideoMaxBitrateKbps = %d, want 6000", cfg.VideoMaxBitrateKbps)
+		}
+		if !cfg.VideoCapEnforced {
+			t.Errorf("VideoCapEnforced = false, want true")
+		}
+		if cfg.VideoSourcePolicy != "coexist" {
+			t.Errorf("VideoSourcePolicy = %q, want coexist", cfg.VideoSourcePolicy)
+		}
+	})
+
+	t.Run("码率覆盖生效", func(t *testing.T) {
+		t.Setenv("RRT_VIDEO_MAX_BITRATE_KBPS", "3000")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.VideoMaxBitrateKbps != 3000 {
+			t.Errorf("VideoMaxBitrateKbps = %d, want 3000", cfg.VideoMaxBitrateKbps)
+		}
+	})
+
+	t.Run("码率非法值不改默认", func(t *testing.T) {
+		t.Setenv("RRT_VIDEO_MAX_BITRATE_KBPS", "-5")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.VideoMaxBitrateKbps != 6000 {
+			t.Errorf("VideoMaxBitrateKbps = %d, want 6000（负数忽略）", cfg.VideoMaxBitrateKbps)
+		}
+		t.Setenv("RRT_VIDEO_MAX_BITRATE_KBPS", "abc")
+		cfg, err = Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.VideoMaxBitrateKbps != 6000 {
+			t.Errorf("VideoMaxBitrateKbps = %d, want 6000（非数字忽略）", cfg.VideoMaxBitrateKbps)
+		}
+	})
+
+	t.Run("enforced 布尔覆盖", func(t *testing.T) {
+		t.Setenv("RRT_VIDEO_CAP_ENFORCED", "false")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.VideoCapEnforced {
+			t.Errorf("VideoCapEnforced = true, want false")
+		}
+	})
+
+	t.Run("policy 合法生效_非法回落", func(t *testing.T) {
+		t.Setenv("RRT_VIDEO_SOURCE_POLICY", "screen_first")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.VideoSourcePolicy != "screen_first" {
+			t.Errorf("VideoSourcePolicy = %q, want screen_first", cfg.VideoSourcePolicy)
+		}
+		t.Setenv("RRT_VIDEO_SOURCE_POLICY", "foo")
+		cfg, err = Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.VideoSourcePolicy != "coexist" {
+			t.Errorf("VideoSourcePolicy = %q, want coexist（非法回落）", cfg.VideoSourcePolicy)
+		}
+	})
+}
+
 func TestLoad_EnvOverrides(t *testing.T) {
 	// Save and restore env vars
 	oldEnv := os.Getenv("RRT_ENV")

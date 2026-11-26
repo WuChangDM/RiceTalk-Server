@@ -218,6 +218,10 @@ func (h *Handler) UpdateConfig(c *gin.Context) {
 		APIPort     *int `json:"apiPort"`
 		LiveKitPort *int `json:"livekitPort"`
 		VPNPort     *int `json:"vpnPort"`
+		// T-P3C-02：媒体治理配置（码率 0 或 500–50000；policy 枚举校验）
+		VideoMaxBitrateKbps *int   `json:"videoMaxBitrateKbps"`
+		VideoCapEnforced    *bool  `json:"videoCapEnforced"`
+		VideoSourcePolicy   string `json:"videoSourcePolicy"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		errors.JSONError(c, errors.ErrBadRequest)
@@ -272,6 +276,25 @@ func (h *Handler) UpdateConfig(c *gin.Context) {
 			return
 		}
 		updates["vpn_port"] = *body.VPNPort
+	}
+	// T-P3C-02：媒体治理字段校验与转发（码率 0=不限或 500–50000 kbps）
+	if body.VideoMaxBitrateKbps != nil {
+		v := *body.VideoMaxBitrateKbps
+		if v != 0 && (v < 500 || v > 50000) {
+			errors.JSONError(c, errors.ErrBadRequest.WithDetails("videoMaxBitrateKbps must be 0 or between 500 and 50000"))
+			return
+		}
+		updates["video_max_bitrate_kbps"] = v
+	}
+	if body.VideoCapEnforced != nil {
+		updates["video_cap_enforced"] = *body.VideoCapEnforced
+	}
+	if body.VideoSourcePolicy != "" {
+		if body.VideoSourcePolicy != "screen_first" && body.VideoSourcePolicy != "game_first" && body.VideoSourcePolicy != "coexist" {
+			errors.JSONError(c, errors.ErrBadRequest.WithDetails("videoSourcePolicy must be screen_first, game_first or coexist"))
+			return
+		}
+		updates["video_source_policy"] = body.VideoSourcePolicy
 	}
 
 	if err := h.service.UpdateConfig(updates); err != nil {
@@ -1048,10 +1071,16 @@ func (h *Handler) AdminUpdateChannel(c *gin.Context) {
 func (h *Handler) AdminDeleteChannel(c *gin.Context) {
 	channelID := c.Param("channelId")
 
-	if err := h.channelSvc.DeleteChannel(channelID); err != nil {
+	deleted, err := h.channelSvc.DeleteChannel(channelID)
+	if err != nil {
 		errors.JSONError(c, err)
 		return
 	}
+
+	// H2：与客户端删除接口保持一致地广播 channel_deleted，否则后台删除后在线客户端
+	// 会一直保留一个已不存在的频道（还会继续向它发消息/加入语音）。
+	// 广播失败不影响删除结果——客户端下次拉取频道列表即可自愈。
+	channel.BroadcastChannelDeleted(h.hub, h.channelSvc, deleted)
 
 	h.service.LogAudit(
 		middleware.GetUserID(c), "admin_delete_channel", "channel",

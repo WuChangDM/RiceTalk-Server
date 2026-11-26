@@ -1,7 +1,9 @@
 package channel
 
 import (
+	"context"
 	"encoding/json"
+	"log"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -13,17 +15,38 @@ import (
 	"ridgericetalk/middleware"
 )
 
-// Handler handles HTTP requests for channels
-type Handler struct {
-	service *Service
-	db      *gorm.DB
-	cfg     *config.Config
-	hub     *realtime.Hub
+// ChannelVoiceCleaner 由 voice 模块实现（voice.Service），用于在频道删除后清理
+// 该频道在 LiveKit 侧的房间资源（H12）。抽成接口是为了让 channel 不反向依赖
+// voice 包，同时测试可注入 fake。
+//
+// 约定：调用发生在 DB 事务提交之后，实现方不得假设删除可以回滚；返回的错误
+// 只会被记录为 WARN，不影响删除结果。
+type ChannelVoiceCleaner interface {
+	CleanupDeletedChannel(ctx context.Context, channelID string, livekitRooms []string) error
 }
 
-// NewHandler creates a new channel handler
-func NewHandler(db *gorm.DB, cfg *config.Config, hub *realtime.Hub) *Handler {
-	return &Handler{service: NewService(db), db: db, cfg: cfg, hub: hub}
+// Handler handles HTTP requests for channels
+type Handler struct {
+	service      *Service
+	db           *gorm.DB
+	cfg          *config.Config
+	hub          *realtime.Hub
+	voiceCleaner ChannelVoiceCleaner
+}
+
+// NewHandler creates a new channel handler.
+//
+// cleaners 为可选参数（变参，兼容既有调用点）：传入 voice.Service 后，删除频道
+// 会顺带清理 LiveKit 房间；不传则退化为「只删 DB + 广播」。
+func NewHandler(db *gorm.DB, cfg *config.Config, hub *realtime.Hub, cleaners ...ChannelVoiceCleaner) *Handler {
+	h := &Handler{service: NewService(db), db: db, cfg: cfg, hub: hub}
+	for _, cleaner := range cleaners {
+		if cleaner != nil {
+			h.voiceCleaner = cleaner
+			break
+		}
+	}
+	return h
 }
 
 // RegisterRoutes registers channel routes
@@ -257,13 +280,70 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 }
 
 // DeleteChannel deletes a channel
+//
+// H2/H12：删除成功后必须让客户端知道（否则用户界面会留着一个已不存在的频道，
+// 客户端还会继续尝试向它发消息/加入语音），并回收该频道在 LiveKit 的房间资源
+// （否则 LiveKit 侧房间/参与者在频道删除后继续存活，形成幽灵房间）。
+//
+// 顺序与失败语义：
+//  1. DB 事务删除（失败直接返回错误，此时什么都没发生）；
+//  2. 向空间成员广播 channel_deleted —— 广播失败只记 WARN，不回滚删除；
+//  3. 清理 LiveKit 房间 —— 失败只记 WARN（客户端收到事件后会主动断开语音，
+//     LiveKit 残留房间由服务端空房回收兜底）。
 func (h *Handler) DeleteChannel(c *gin.Context) {
 	id := c.Param("id")
-	if err := h.service.DeleteChannel(id); err != nil {
+	deleted, err := h.service.DeleteChannel(id)
+	if err != nil {
 		errors.JSONError(c, err)
 		return
 	}
+
+	BroadcastChannelDeleted(h.hub, h.service, deleted)
+	if h.voiceCleaner != nil && len(deleted.LiveKitRooms) > 0 {
+		if err := h.voiceCleaner.CleanupDeletedChannel(c.Request.Context(), deleted.ID, deleted.LiveKitRooms); err != nil {
+			log.Printf("[channel] 删除频道后清理 LiveKit 资源失败 channel=%s rooms=%v: %v",
+				deleted.ID, deleted.LiveKitRooms, err)
+		}
+	}
+
 	errors.Success(c, gin.H{"message": "channel deleted"})
+}
+
+// BroadcastChannelDeleted 把 channel_deleted 事件定向送达该空间的全部在线成员。
+//
+// 供两条删除路径共用：客户端频道接口（channel.Handler.DeleteChannel）与
+// 管理后台（admin.Handler.AdminDeleteChannel）——后者同样需要通知在线客户端，
+// 否则用户界面上会残留一个已删除的频道。
+//
+// 不用 BroadcastToChannel：频道删除后订阅关系已无意义，且「频道列表」页面上的
+// 用户未必订阅了该频道，只有按空间成员投递才能覆盖所有需要移除条目的人。
+// 成员查询失败时跳过广播（fail-closed，审计 N9 先例）。
+//
+// 本函数不返回错误：广播失败只影响实时性（客户端下次拉取频道列表即自愈），
+// 绝不能因此让删除结果变成失败。
+func BroadcastChannelDeleted(hub *realtime.Hub, svc *Service, deleted *DeletedChannel) {
+	if hub == nil || svc == nil || deleted == nil || deleted.SpaceID == "" {
+		return
+	}
+	members := svc.SpaceMemberIDs(deleted.SpaceID)
+	if len(members) == 0 {
+		log.Printf("[channel] 频道已删除但未找到空间成员，跳过广播 channel=%s space=%s", deleted.ID, deleted.SpaceID)
+		return
+	}
+	data, err := json.Marshal(map[string]interface{}{
+		"type": "channel_deleted",
+		"payload": map[string]interface{}{
+			"channelId": deleted.ID,
+			"spaceId":   deleted.SpaceID,
+			"name":      deleted.Name,
+			"type":      deleted.Type,
+		},
+	})
+	if err != nil {
+		log.Printf("[channel] 序列化 channel_deleted 事件失败 channel=%s: %v", deleted.ID, err)
+		return
+	}
+	hub.BroadcastToUsers(members, data)
 }
 
 // PinMessage pins a message to the channel

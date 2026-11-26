@@ -250,7 +250,7 @@ func TestLegacyDMOperationsAreNotPublic(t *testing.T) {
 	} else {
 		assertChannelNotFound(t, err)
 	}
-	if err := svc.DeleteChannel(dm.ID); err == nil {
+	if _, err := svc.DeleteChannel(dm.ID); err == nil {
 		t.Fatal("expected DeleteChannel to reject legacy DM")
 	} else {
 		assertChannelNotFound(t, err)
@@ -309,8 +309,12 @@ func TestDeleteChannelWithScreenShareSession(t *testing.T) {
 		t.Fatalf("create other screen share session: %v", err)
 	}
 
-	if err := svc.DeleteChannel(ch.ID); err != nil {
+	deleted, err := svc.DeleteChannel(ch.ID)
+	if err != nil {
 		t.Fatalf("DeleteChannel: %v", err)
+	}
+	if deleted.SpaceID != space.ID {
+		t.Fatalf("deleted.SpaceID = %q, want %q", deleted.SpaceID, space.ID)
 	}
 
 	var remaining int64

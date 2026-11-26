@@ -192,6 +192,13 @@ func Migrate(db *DB, log *applogger.Logger) error {
 		log.Warn("failed to reconcile CloudFS partial unique indexes (SQLite)", "error", err)
 	}
 
+	// 1.9.6-E1 (LB-1): SQLite 没有版本化迁移，AutoMigrate 也不会给既有表补
+	// (game_type, user_id) 唯一索引；这里先去重再建唯一索引。与 CloudFS 不同，
+	// 失败**必须上抛**——吞掉会留下「重复行 + 无唯一索引」的库，继续丢成绩。
+	if err := migrateMinigameLeaderboardUniqueIndexSQLite(db.DB); err != nil {
+		return fmt.Errorf("migrate: minigame leaderboard unique index: %w", err)
+	}
+
 	// C7: 在 PostgreSQL 环境添加外键约束
 	if err := addForeignKeyConstraints(db.DB, log); err != nil {
 		log.Warn("failed to add foreign key constraints", "error", err)

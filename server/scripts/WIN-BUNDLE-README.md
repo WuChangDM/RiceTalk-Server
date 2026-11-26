@@ -102,14 +102,62 @@
 > 若只想「看看会发生什么、不碰任何文件」，请用 **`-DryRun`**（只打印计划、不落盘）。
 > `-SkipDeploy` 适合「只改端口/对外地址」的场合，但请预期配置被覆盖与一次服务重启。
 
-## 七、卸载
+## 七、长稳部署：务必解除计划任务的 72 小时上限（DEPLOY-2）
+
+Windows Server 的计划任务默认带 **`ExecutionTimeLimit = PT72H`**：服务端以计划任务方式启动后，
+**运行满 72 小时会被 Task Scheduler 强制终止**（表现为「跑了三天整点突然掉线」）。
+
+### 排障特征（看到这些就是 DEPLOY-2）
+
+| 证据 | 值 |
+|---|---|
+| 服务端消失时间 | 启动时间 + **整 72 小时**（如 11-01 10:06 启动 → 11-04 10:06 消失） |
+| 服务端日志末尾 | `[livekit:err] exit requested, shutting down {"signal":"terminated"}` 紧跟 `server exited` |
+| 计划任务结果 | `Get-ScheduledTask RidgeRiceTalk-Server` → `Settings.ExecutionTimeLimit = PT72H`；`LastTaskResult = 267014 (0x41306)` |
+
+### 修复（幂等，不重启服务）
+
+```powershell
+# 在有管理员权限的 PowerShell 里，用部署包内的脚本重跑一次（不重新解包、不重启服务）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy-windows.ps1 `
+  -FromBundle . -SkipDeploy -NoStart -NoBrowser -NoConsole -NoFirewall -InstallTask
+```
+
+该命令会把已存在的 `RidgeRiceTalk-Server` 任务改为：
+
+- `ExecutionTimeLimit = PT0S`（不限制运行时长）
+- `DisallowStartIfOnBatteries = False`、`StopIfGoingOnBatteries = False`（带电池机器不会被电池策略停掉）
+- `MultipleInstances = IgnoreNew`、`RestartCount = 3`、`RestartInterval = PT1M`
+
+自检：
+
+```powershell
+$t = Get-ScheduledTask -TaskName RidgeRiceTalk-Server
+[pscustomobject]@{
+  ExecutionTimeLimit = $t.Settings.ExecutionTimeLimit         # 期望 PT0S
+  DisallowBattery    = $t.Settings.DisallowStartIfOnBatteries # 期望 False
+  StopOnBattery      = $t.Settings.StopIfGoingOnBatteries     # 期望 False
+  MultipleInstances  = $t.Settings.MultipleInstances          # 期望 IgnoreNew
+}
+```
+
+> 部署脚本每次运行都会做门禁校验：任务存在且上限不是 `PT0S` 时直接 `FAIL` 并提示加 `-InstallTask` 修复。
+> 不用计划任务（手工双击 / 控制台启动）没有此限制，但**重启后不会自启**。
+
+> **已知限制（版本差异）**：本修复自 **0.4.5 / 1.11.0 包**起生效。`ridgetalk-win-server-0.4.4`（1.10.0）及更早包内的
+> `scripts\deploy-windows.ps1` **不识别 `-InstallTask`**（会报 `找不到与参数名称 InstallTask 匹配的参数`）。
+> 旧包部署的机器请用 1.11.0+ 包的脚本加固，或直接点源 1.11.0+ 包内的 `server\scripts\lib\windows-task.ps1`：
+> `powershell -Command ". <路径>\windows-task.ps1; Register-RidgeTalkTask -TaskName RidgeRiceTalk-Server -Repair"`
+> （只改任务设置：不重建任务、不重启服务）。旧包**不重打包**，`1.10.0-win11` 包保持原样。
+
+## 八、卸载
 
 1. 关闭「启动服务端.cmd」窗口，或任务管理器结束 `ridgericetalk.exe`；
 2. 删除 `C:\RidgeRiceTalk` 整个目录（**先备份 `server\storage\`**）；
 3. 删除桌面与开始菜单的「RidgeRiceTalk 服务端控制台」快捷方式；
 4. 如需清理防火墙规则：`Get-NetFirewallRule -DisplayName 'RidgeRiceTalk*' | Remove-NetFirewallRule`。
 
-## 八、常见问题
+## 九、常见问题
 
 | 现象 | 处理 |
 |---|---|
@@ -122,7 +170,7 @@
 | 健康检查一直失败 | 看 `logs\` 与常驻窗口；SQLite 目录不可写时也会失败 |
 | 首次登录没令牌 | 重启服务端看启动日志里的 bootstrap token；或在控制台「日志」页查看 |
 
-## 九、包内清单
+## 十、包内清单
 
 ```
 ridgetalk-win-server-{{VERSION}}/

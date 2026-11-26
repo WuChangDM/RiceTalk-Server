@@ -161,16 +161,6 @@ type UserSession struct {
 	CreatedAt    time.Time `json:"createdAt"`
 }
 
-// E2EEKey stores per-room end-to-end encryption keys
-// The key is encrypted at rest using the server's JWTSecret.
-type E2EEKey struct {
-	ID        string    `gorm:"primaryKey;size:64" json:"id"`
-	RoomID    string    `gorm:"size:64;not null;index;uniqueIndex:idx_e2ee_key_room" json:"roomId"`
-	KeyBytes  string    `gorm:"size:512;not null" json:"-"` // base64 encoded AES-256 encrypted key
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
-}
-
 // AdminBootstrapToken stores the one-time bootstrap token
 // TokenHash is bcrypt hash of the plaintext token (never store plaintext)
 type AdminBootstrapToken struct {
@@ -285,21 +275,21 @@ type OGCache struct {
 // VoiceRoom represents an independent voice room state.
 // A room belongs to a Space and may optionally be bound to a text/voice channel.
 type VoiceRoom struct {
-	ID            string  `gorm:"primaryKey;size:64" json:"id"`
-	SpaceID       string  `gorm:"size:64;not null;index" json:"spaceId"`
-	BindChannelID *string `gorm:"size:64;index" json:"bindChannelId,omitempty"`
-	LiveKitRoom   string  `gorm:"size:128" json:"liveKitRoom"`
-	E2EEEnabled   bool    `gorm:"default:false" json:"e2eeEnabled"`
-	// DES-20261006-01 §二（E2EE 二期·零知识密钥协商）：
-	//   - E2EEPassphraseEnabled=true 表示本房间启用「房间口令」派生模式；
+	ID            string    `gorm:"primaryKey;size:64" json:"id"`
+	SpaceID       string    `gorm:"size:64;not null;index" json:"spaceId"`
+	BindChannelID *string   `gorm:"size:64;index" json:"bindChannelId,omitempty"`
+	LiveKitRoom   string    `gorm:"size:128" json:"liveKitRoom"`
+	Quality       string    `gorm:"size:16;default:'standard'" json:"quality"`
+	// DES-20261124-01（T-P42-05 E2EE 恢复接入·passphrase-only）：
+	//   - E2EEPassphraseEnabled=true 表示本房间启用「房间口令」派生模式（新语义：走 NAE 原生全轨加密）；
 	//   - E2EEMagic 保管客户端上传的 magic 校验 blob（AES-GCM 密文的 base64）。
 	// 口令与派生密钥永不出端：服务端只保管密文 blob，无法解密房间内容，
-	// 也不在此路径保存/下发任何密钥本体（一期 server 模式的 E2EEKey 行保持不动，
-	// 口令清除后自动退回一期服务端分发模式）。两字段不外露到房间 JSON（json:"-"），
+	// 也不在此路径保存/下发任何密钥本体。两字段不外露到房间 JSON（json:"-"），
 	// 客户端一律经 GET /voice/e2ee/key 的 mode 字段感知口令模式。
+	// 列名依赖 GORM 默认命名（e2_ee_passphrase_enabled / e2_ee_magic），
+	// 与 000043/000050/000051 迁移拼写保持一致，勿加自定义 column tag。
 	E2EEPassphraseEnabled bool      `gorm:"default:false" json:"-"`
 	E2EEMagic             string    `gorm:"type:text" json:"-"`
-	Quality               string    `gorm:"size:16;default:'standard'" json:"quality"`
 	CreatedAt             time.Time `json:"createdAt"`
 	UpdatedAt             time.Time `json:"updatedAt"`
 }
@@ -704,9 +694,14 @@ type AdminConfig struct {
 	MaxFileSize int `gorm:"default:0" json:"maxFileSize"`
 	// MaxStorageGB 限制软件最大磁盘占用（单位 GB，默认 10）。
 	// 由管理后台存储设置维护，超限时触发自动清理。
-	MaxStorageGB int       `gorm:"default:10" json:"maxStorageGB"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	MaxStorageGB int `gorm:"default:10" json:"maxStorageGB"`
+	// T-P3C-02：房间级视频码率上限与来源策略（P3-c 服务端媒体治理）。
+	// VideoMaxBitrateKbps=0 表示不限；VideoSourcePolicy ∈ screen_first/game_first/coexist。
+	VideoMaxBitrateKbps int       `gorm:"default:6000" json:"videoMaxBitrateKbps"`
+	VideoCapEnforced    bool      `gorm:"default:true" json:"videoCapEnforced"`
+	VideoSourcePolicy   string    `gorm:"size:16;default:'coexist'" json:"videoSourcePolicy"`
+	CreatedAt           time.Time `json:"createdAt"`
+	UpdatedAt           time.Time `json:"updatedAt"`
 }
 
 // AuditLog stores security audit events

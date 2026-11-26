@@ -302,11 +302,39 @@ func (s *Service) UpdateChannel(channelID string, updates map[string]interface{}
 	return nil
 }
 
+// DeletedChannel 是一次频道删除的结果快照。
+//
+// 删除事务提交后 handler 还要做两件事（H2/H12）：向空间成员广播
+// channel_deleted、清理该频道在 LiveKit 侧的房间资源。两者都在事务之外，
+// 失败只记日志、不回滚删除——DB 才是真相源，LiveKit/WS 是可以自愈的外部副作用。
+type DeletedChannel struct {
+	ID                 string
+	SpaceID            string
+	Name               string
+	Type               string
+	LiveKitRooms       []string
+	ActiveParticipants int
+}
+
+// SpaceMemberIDs 查询空间全部成员的用户 ID。查询失败返回 nil：调用方跳过广播，
+// 宁可少一次实时通知也不把事件泄露给非成员（fail-closed，审计 N9 先例）。
+func (s *Service) SpaceMemberIDs(spaceID string) []string {
+	if spaceID == "" || s.db == nil {
+		return nil
+	}
+	var ids []string
+	if err := s.db.Model(&model.Membership{}).Where("space_id = ?", spaceID).Pluck("user_id", &ids).Error; err != nil {
+		return nil
+	}
+	return ids
+}
+
 // DeleteChannel deletes a channel and all its associated data
-func (s *Service) DeleteChannel(channelID string) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+func (s *Service) DeleteChannel(channelID string) (*DeletedChannel, error) {
+	deleted := &DeletedChannel{}
+	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var ch model.Channel
-		if err := tx.Select("id, type").First(&ch, "id = ?", channelID).Error; err != nil {
+		if err := tx.Select("id, type, space_id, name").First(&ch, "id = ?", channelID).Error; err != nil {
 			if err == gorm.ErrRecordNotFound {
 				return errors.New(errors.CHANNEL_NOT_FOUND, "channel not found")
 			}
@@ -315,6 +343,10 @@ func (s *Service) DeleteChannel(channelID string) error {
 		if strings.EqualFold(ch.Type, "dm") {
 			return errors.New(errors.CHANNEL_NOT_FOUND, "channel not found")
 		}
+		deleted.ID = ch.ID
+		deleted.SpaceID = ch.SpaceID
+		deleted.Name = ch.Name
+		deleted.Type = ch.Type
 
 		// 1. Delete reactions for messages in this channel
 		var messageIDs []string
@@ -333,11 +365,29 @@ func (s *Service) DeleteChannel(channelID string) error {
 		}
 
 		// 3. Delete voice participants for voice rooms in this channel
-		var roomIDs []string
-		if err := tx.Model(&model.VoiceRoom{}).Where("bind_channel_id = ?", channelID).Pluck("id", &roomIDs).Error; err != nil {
+		//    同时把 LiveKit 房间名与活跃参与者数带出事务：删完 DB 后 handler 需
+		//    用它们清理 LiveKit（H12）与记录日志。
+		var rooms []model.VoiceRoom
+		if err := tx.Select("id", "live_kit_room").
+			Where("bind_channel_id = ?", channelID).
+			Find(&rooms).Error; err != nil {
 			return errors.ErrInternal
 		}
+		roomIDs := make([]string, 0, len(rooms))
+		for _, room := range rooms {
+			roomIDs = append(roomIDs, room.ID)
+			if room.LiveKitRoom != "" {
+				deleted.LiveKitRooms = append(deleted.LiveKitRooms, room.LiveKitRoom)
+			}
+		}
 		if len(roomIDs) > 0 {
+			var active int64
+			if err := tx.Model(&model.VoiceParticipant{}).
+				Where("room_id IN ? AND left_at IS NULL", roomIDs).
+				Count(&active).Error; err != nil {
+				return errors.ErrInternal
+			}
+			deleted.ActiveParticipants = int(active)
 			if err := tx.Where("room_id IN ?", roomIDs).Delete(&model.VoiceParticipant{}).Error; err != nil {
 				return errors.ErrInternal
 			}
@@ -379,6 +429,10 @@ func (s *Service) DeleteChannel(channelID string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return deleted, nil
 }
 
 // ReorderChannels updates channel positions

@@ -141,8 +141,8 @@ func (a *App) registerAPIRoutes(api *gin.RouterGroup) {
 	userHandler := user.NewHandler(a.db.DB, a.cfg, a.hub)
 	userHandler.RegisterRoutes(api)
 
-	// Channel routes
-	channelHandler := channel.NewHandler(a.db.DB, a.cfg, a.hub)
+	// Channel routes（H12：注入 voice 清理器——删除频道时顺带回收 LiveKit 房间）
+	channelHandler := channel.NewHandler(a.db.DB, a.cfg, a.hub, a.voiceHandler.Service())
 	channelHandler.RegisterRoutes(api)
 
 	// Message routes

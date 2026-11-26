@@ -14,36 +14,36 @@ type ErrorCode string
 
 const (
 	// Auth
-	AUTH_INVALID_CREDENTIALS    ErrorCode = "AUTH_INVALID_CREDENTIALS"
-	AUTH_TOKEN_MISSING          ErrorCode = "AUTH_TOKEN_MISSING"
-	AUTH_TOKEN_INVALID          ErrorCode = "AUTH_TOKEN_INVALID"
-	AUTH_TOKEN_EXPIRED          ErrorCode = "AUTH_TOKEN_EXPIRED"
-	AUTH_UNAUTHORIZED           ErrorCode = "AUTH_UNAUTHORIZED"
-	AUTH_FORBIDDEN              ErrorCode = "AUTH_FORBIDDEN"
-	AUTH_SERVER_NOT_INITIALIZED ErrorCode = "AUTH_SERVER_NOT_INITIALIZED"
-	AUTH_CSRF_TOKEN_MISSING     ErrorCode = "AUTH_CSRF_TOKEN_MISSING"
-	AUTH_CSRF_TOKEN_INVALID     ErrorCode = "AUTH_CSRF_TOKEN_INVALID"
-	AUTH_USER_EXISTS            ErrorCode = "AUTH_USER_EXISTS"
-	AUTH_EMAIL_EXISTS           ErrorCode = "AUTH_EMAIL_EXISTS" // alias for backward compat
-	AUTH_EMAIL_ALREADY_EXISTS   ErrorCode = "AUTH_EMAIL_ALREADY_EXISTS"
-	AUTH_ACCOUNT_LOCKED         ErrorCode = "AUTH_ACCOUNT_LOCKED"
-	AUTH_ACCOUNT_LOCK_NOTIFY    ErrorCode = "AUTH_ACCOUNT_LOCK_NOTIFY"
-	AUTH_PASSWORD_BREACHED      ErrorCode = "AUTH_PASSWORD_BREACHED"
-	AUTH_PASSWORD_REUSED        ErrorCode = "AUTH_PASSWORD_REUSED" // H10: password matches a recent history entry
-	AUTH_USER_DISABLED          ErrorCode = "AUTH_USER_DISABLED"
-	AUTH_USER_NOT_FOUND         ErrorCode = "AUTH_USER_NOT_FOUND" // L6: user not found by login ID (design doc §2.2)
-	AUTH_RESET_TOKEN_INVALID    ErrorCode = "AUTH_RESET_TOKEN_INVALID"
-	AUTH_RESET_TOKEN_EXPIRED    ErrorCode = "AUTH_RESET_TOKEN_EXPIRED"
-	AUTH_RESET_TOKEN_USED       ErrorCode = "AUTH_RESET_TOKEN_USED"
+	AUTH_INVALID_CREDENTIALS         ErrorCode = "AUTH_INVALID_CREDENTIALS"
+	AUTH_TOKEN_MISSING               ErrorCode = "AUTH_TOKEN_MISSING"
+	AUTH_TOKEN_INVALID               ErrorCode = "AUTH_TOKEN_INVALID"
+	AUTH_TOKEN_EXPIRED               ErrorCode = "AUTH_TOKEN_EXPIRED"
+	AUTH_UNAUTHORIZED                ErrorCode = "AUTH_UNAUTHORIZED"
+	AUTH_FORBIDDEN                   ErrorCode = "AUTH_FORBIDDEN"
+	AUTH_SERVER_NOT_INITIALIZED      ErrorCode = "AUTH_SERVER_NOT_INITIALIZED"
+	AUTH_CSRF_TOKEN_MISSING          ErrorCode = "AUTH_CSRF_TOKEN_MISSING"
+	AUTH_CSRF_TOKEN_INVALID          ErrorCode = "AUTH_CSRF_TOKEN_INVALID"
+	AUTH_USER_EXISTS                 ErrorCode = "AUTH_USER_EXISTS"
+	AUTH_EMAIL_EXISTS                ErrorCode = "AUTH_EMAIL_EXISTS" // alias for backward compat
+	AUTH_EMAIL_ALREADY_EXISTS        ErrorCode = "AUTH_EMAIL_ALREADY_EXISTS"
+	AUTH_ACCOUNT_LOCKED              ErrorCode = "AUTH_ACCOUNT_LOCKED"
+	AUTH_ACCOUNT_LOCK_NOTIFY         ErrorCode = "AUTH_ACCOUNT_LOCK_NOTIFY"
+	AUTH_PASSWORD_BREACHED           ErrorCode = "AUTH_PASSWORD_BREACHED"
+	AUTH_PASSWORD_REUSED             ErrorCode = "AUTH_PASSWORD_REUSED" // H10: password matches a recent history entry
+	AUTH_USER_DISABLED               ErrorCode = "AUTH_USER_DISABLED"
+	AUTH_USER_NOT_FOUND              ErrorCode = "AUTH_USER_NOT_FOUND" // L6: user not found by login ID (design doc §2.2)
+	AUTH_RESET_TOKEN_INVALID         ErrorCode = "AUTH_RESET_TOKEN_INVALID"
+	AUTH_RESET_TOKEN_EXPIRED         ErrorCode = "AUTH_RESET_TOKEN_EXPIRED"
+	AUTH_RESET_TOKEN_USED            ErrorCode = "AUTH_RESET_TOKEN_USED"
 	AUTH_SECURITY_QUESTION_NOT_SET   ErrorCode = "AUTH_SECURITY_QUESTION_NOT_SET"
 	AUTH_SECURITY_QUESTION_INCORRECT ErrorCode = "AUTH_SECURITY_QUESTION_INCORRECT"
 	AUTH_SECURITY_QUESTION_LOCKED    ErrorCode = "AUTH_SECURITY_QUESTION_LOCKED"
 	AUTH_SECURITY_QUESTION_INVALID   ErrorCode = "AUTH_SECURITY_QUESTION_INVALID"
 	AUTH_SECURITY_QUESTION_DUPLICATE ErrorCode = "AUTH_SECURITY_QUESTION_DUPLICATE"
-	AUTH_BOOTSTRAP_TOKEN_INVALID ErrorCode = "AUTH_BOOTSTRAP_TOKEN_INVALID"
-	AUTH_BOOTSTRAP_TOKEN_USED   ErrorCode = "AUTH_BOOTSTRAP_TOKEN_USED"
-	AUTH_ALREADY_INITIALIZED    ErrorCode = "AUTH_ALREADY_INITIALIZED" // H1: server already initialized when env-based owner creation attempted
-	AUTH_DISPLAY_NAME_EXISTS    ErrorCode = "AUTH_DISPLAY_NAME_EXISTS" // FIX-2026-0808-01: display name must be unique within the user's space
+	AUTH_BOOTSTRAP_TOKEN_INVALID     ErrorCode = "AUTH_BOOTSTRAP_TOKEN_INVALID"
+	AUTH_BOOTSTRAP_TOKEN_USED        ErrorCode = "AUTH_BOOTSTRAP_TOKEN_USED"
+	AUTH_ALREADY_INITIALIZED         ErrorCode = "AUTH_ALREADY_INITIALIZED" // H1: server already initialized when env-based owner creation attempted
+	AUTH_DISPLAY_NAME_EXISTS         ErrorCode = "AUTH_DISPLAY_NAME_EXISTS" // FIX-2026-0808-01: display name must be unique within the user's space
 	// A4-S1（DES-20261001-01 §5.2）：访问令牌缺少 session_id 声明（旧 token），
 	// 无法定位「当前会话」——revoke-others 需要它来保住自己不下线。
 	AUTH_NO_SESSION_CONTEXT ErrorCode = "AUTH_NO_SESSION_CONTEXT"
@@ -65,14 +65,14 @@ const (
 	VOICE_SERVICE_UNAVAILABLE ErrorCode = "VOICE_SERVICE_UNAVAILABLE"
 
 	// Bot
-	BOT_NOT_FOUND              ErrorCode = "BOT_NOT_FOUND"
-	BOT_QUEUE_FULL             ErrorCode = "BOT_QUEUE_FULL"
-	BOT_TTS_CONSENT_REQUIRED   ErrorCode = "BOT_TTS_CONSENT_REQUIRED"
-	BOT_NETEASE_API_ERROR      ErrorCode = "BOT_NETEASE_API_ERROR"
+	BOT_NOT_FOUND                     ErrorCode = "BOT_NOT_FOUND"
+	BOT_QUEUE_FULL                    ErrorCode = "BOT_QUEUE_FULL"
+	BOT_TTS_CONSENT_REQUIRED          ErrorCode = "BOT_TTS_CONSENT_REQUIRED"
+	BOT_NETEASE_API_ERROR             ErrorCode = "BOT_NETEASE_API_ERROR"
 	BOT_NETEASE_VERIFICATION_REQUIRED ErrorCode = "BOT_NETEASE_VERIFICATION_REQUIRED"
-	BOT_NETEASE_NOT_CONFIGURED ErrorCode = "BOT_NETEASE_NOT_CONFIGURED"
-	BOT_NETEASE_UNREACHABLE    ErrorCode = "BOT_NETEASE_UNREACHABLE"
-	BOT_TTS_NOT_CONFIGURED     ErrorCode = "BOT_TTS_NOT_CONFIGURED"
+	BOT_NETEASE_NOT_CONFIGURED        ErrorCode = "BOT_NETEASE_NOT_CONFIGURED"
+	BOT_NETEASE_UNREACHABLE           ErrorCode = "BOT_NETEASE_UNREACHABLE"
+	BOT_TTS_NOT_CONFIGURED            ErrorCode = "BOT_TTS_NOT_CONFIGURED"
 
 	// File
 	FILE_TOO_LARGE     ErrorCode = "FILE_TOO_LARGE"
@@ -133,11 +133,6 @@ const (
 	VOICE_ROOM_FULL           ErrorCode = "VOICE_ROOM_FULL"
 	VOICE_ALREADY_IN_ROOM     ErrorCode = "VOICE_ALREADY_IN_ROOM"
 	VOICE_QUALITY_UNAVAILABLE ErrorCode = "VOICE_QUALITY_UNAVAILABLE"
-	VOICE_E2EE_REQUIRED       ErrorCode = "VOICE_E2EE_REQUIRED"
-	// VOICE_E2EE_RECORDING_UNSUPPORTED: E2EE 房间中的加密轨在 LiveKit Egress 侧
-	// 无法解密（egress 参与者拿不到客户端密钥），录像只会得到噪声/黑屏，
-	// 因此直接拒绝而不是产出坏录像。见 DES-2026-0912-06 §4.6。
-	VOICE_E2EE_RECORDING_UNSUPPORTED ErrorCode = "VOICE_E2EE_RECORDING_UNSUPPORTED"
 
 	// Bot extensions
 	BOT_NOT_PLAYING       ErrorCode = "BOT_NOT_PLAYING"
@@ -156,19 +151,19 @@ const (
 	WHITEBOARD_NOT_FOUND        ErrorCode = "WHITEBOARD_NOT_FOUND"
 	WHITEBOARD_STROKE_TOO_LARGE ErrorCode = "WHITEBOARD_STROKE_TOO_LARGE"
 	// M27: Whiteboard module dedicated codes (API 错误码规范 §6.10)
-	WHITEBOARD_ARCHIVE_NOT_FOUND  ErrorCode = "WHITEBOARD_ARCHIVE_NOT_FOUND"
-	WHITEBOARD_SESSION_NOT_JOINED ErrorCode = "WHITEBOARD_SESSION_NOT_JOINED"
-	WHITEBOARD_CLEAR_NOT_ALLOWED  ErrorCode = "WHITEBOARD_CLEAR_NOT_ALLOWED"
+	WHITEBOARD_ARCHIVE_NOT_FOUND   ErrorCode = "WHITEBOARD_ARCHIVE_NOT_FOUND"
+	WHITEBOARD_SESSION_NOT_JOINED  ErrorCode = "WHITEBOARD_SESSION_NOT_JOINED"
+	WHITEBOARD_CLEAR_NOT_ALLOWED   ErrorCode = "WHITEBOARD_CLEAR_NOT_ALLOWED"
 	WHITEBOARD_ARCHIVE_NOT_ALLOWED ErrorCode = "WHITEBOARD_ARCHIVE_NOT_ALLOWED"
 	WHITEBOARD_DELETE_NOT_ALLOWED  ErrorCode = "WHITEBOARD_DELETE_NOT_ALLOWED"
 
 	// Screen share extensions
 	SCREEN_SHARE_ALREADY_ACTIVE      ErrorCode = "SCREEN_SHARE_ALREADY_ACTIVE"
 	SCREEN_SHARE_NOT_ACTIVE          ErrorCode = "SCREEN_SHARE_NOT_ACTIVE"
-	SCREENSHARE_WEB_FORBIDDEN        ErrorCode = "SCREENSHARE_WEB_FORBIDDEN"                     // Web 端不允许发起屏幕共享
-	SCREENSHARE_FORCE_STOP_FORBIDDEN ErrorCode = "SCREENSHARE_FORCE_STOP_FORBIDDEN"             // M21: 无权强制终止屏幕共享
-	SCREEN_MAX_VIEWERS_REACHED       ErrorCode = "SCREEN_MAX_VIEWERS_REACHED"                    // 屏幕共享观看人数已达上限
-	SCREEN_SOURCE_INVALID            ErrorCode = "SCREEN_SOURCE_INVALID"                         // 无效的屏幕共享源
+	SCREENSHARE_WEB_FORBIDDEN        ErrorCode = "SCREENSHARE_WEB_FORBIDDEN"        // Web 端不允许发起屏幕共享
+	SCREENSHARE_FORCE_STOP_FORBIDDEN ErrorCode = "SCREENSHARE_FORCE_STOP_FORBIDDEN" // M21: 无权强制终止屏幕共享
+	SCREEN_MAX_VIEWERS_REACHED       ErrorCode = "SCREEN_MAX_VIEWERS_REACHED"       // 屏幕共享观看人数已达上限
+	SCREEN_SOURCE_INVALID            ErrorCode = "SCREEN_SOURCE_INVALID"            // 无效的屏幕共享源
 
 	// CloudFS extensions
 	CLOUDFS_FOLDER_NOT_FOUND ErrorCode = "CLOUDFS_FOLDER_NOT_FOUND"
@@ -183,16 +178,16 @@ const (
 	CLOUDFS_PERMISSION_DENIED ErrorCode = "CLOUDFS_PERMISSION_DENIED"
 
 	// DES-2026-0912-05: 云文件分享链接（唯一免鉴权业务接口）
-	SHARE_NOT_FOUND            ErrorCode = "SHARE_NOT_FOUND"            // token 不存在
-	SHARE_EXPIRED              ErrorCode = "SHARE_EXPIRED"              // 已过期
-	SHARE_REVOKED              ErrorCode = "SHARE_REVOKED"              // 已撤销
-	SHARE_DOWNLOAD_LIMITED     ErrorCode = "SHARE_DOWNLOAD_LIMITED"     // 已达下载次数上限
-	SHARE_UNAVAILABLE          ErrorCode = "SHARE_UNAVAILABLE"          // 并发争抢落败等兜底拒绝
-	SHARE_VERIFY_FAILED        ErrorCode = "SHARE_VERIFY_FAILED"        // 「分享不存在」与「密码错误」共用，不可区分
-	SHARE_TICKET_INVALID       ErrorCode = "SHARE_TICKET_INVALID"       // 缺少/无效的一次性下载凭据
-	SHARE_TTL_INVALID          ErrorCode = "SHARE_TTL_INVALID"          // 过期时间缺失或超出上限
+	SHARE_NOT_FOUND             ErrorCode = "SHARE_NOT_FOUND"             // token 不存在
+	SHARE_EXPIRED               ErrorCode = "SHARE_EXPIRED"               // 已过期
+	SHARE_REVOKED               ErrorCode = "SHARE_REVOKED"               // 已撤销
+	SHARE_DOWNLOAD_LIMITED      ErrorCode = "SHARE_DOWNLOAD_LIMITED"      // 已达下载次数上限
+	SHARE_UNAVAILABLE           ErrorCode = "SHARE_UNAVAILABLE"           // 并发争抢落败等兜底拒绝
+	SHARE_VERIFY_FAILED         ErrorCode = "SHARE_VERIFY_FAILED"         // 「分享不存在」与「密码错误」共用，不可区分
+	SHARE_TICKET_INVALID        ErrorCode = "SHARE_TICKET_INVALID"        // 缺少/无效的一次性下载凭据
+	SHARE_TTL_INVALID           ErrorCode = "SHARE_TTL_INVALID"           // 过期时间缺失或超出上限
 	SHARE_MAX_DOWNLOADS_INVALID ErrorCode = "SHARE_MAX_DOWNLOADS_INVALID" // 次数上限为负
-	SHARE_PASSWORD_INVALID     ErrorCode = "SHARE_PASSWORD_INVALID"     // 创建时密码不合法（过长等）
+	SHARE_PASSWORD_INVALID      ErrorCode = "SHARE_PASSWORD_INVALID"      // 创建时密码不合法（过长等）
 
 	// M27: SharedDoc module dedicated codes (API 错误码规范 §6.12)
 	SHAREDOC_NOT_FOUND         ErrorCode = "SHAREDOC_NOT_FOUND"
@@ -208,27 +203,27 @@ const (
 	SCHEDULE_INVITE_INVALID    ErrorCode = "SCHEDULE_INVITE_INVALID" // A8-S1: 邀请参数无效（受邀人非成员/超上限/含创建者/应答状态非法）
 
 	// M27: Minigame module dedicated codes (API 错误码规范 §6.14)
-	MINIGAME_NOT_FOUND           ErrorCode = "MINIGAME_NOT_FOUND"
-	MINIGAME_ROOM_FULL           ErrorCode = "MINIGAME_ROOM_FULL"
-	MINIGAME_ALREADY_IN_ROOM     ErrorCode = "MINIGAME_ALREADY_IN_ROOM"
-	MINIGAME_NOT_IN_ROOM         ErrorCode = "MINIGAME_NOT_IN_ROOM"
-	MINIGAME_INVALID_ACTION      ErrorCode = "MINIGAME_INVALID_ACTION"
-	MINIGAME_NOT_YOUR_TURN       ErrorCode = "MINIGAME_NOT_YOUR_TURN"
+	MINIGAME_NOT_FOUND            ErrorCode = "MINIGAME_NOT_FOUND"
+	MINIGAME_ROOM_FULL            ErrorCode = "MINIGAME_ROOM_FULL"
+	MINIGAME_ALREADY_IN_ROOM      ErrorCode = "MINIGAME_ALREADY_IN_ROOM"
+	MINIGAME_NOT_IN_ROOM          ErrorCode = "MINIGAME_NOT_IN_ROOM"
+	MINIGAME_INVALID_ACTION       ErrorCode = "MINIGAME_INVALID_ACTION"
+	MINIGAME_NOT_YOUR_TURN        ErrorCode = "MINIGAME_NOT_YOUR_TURN"
 	MINIGAME_GAME_ALREADY_STARTED ErrorCode = "MINIGAME_GAME_ALREADY_STARTED"
-	MINIGAME_GAME_NOT_STARTED    ErrorCode = "MINIGAME_GAME_NOT_STARTED"
-	MINIGAME_GAME_ALREADY_ENDED  ErrorCode = "MINIGAME_GAME_ALREADY_ENDED"
-	MINIGAME_MODULE_DISABLED     ErrorCode = "MINIGAME_MODULE_DISABLED"
+	MINIGAME_GAME_NOT_STARTED     ErrorCode = "MINIGAME_GAME_NOT_STARTED"
+	MINIGAME_GAME_ALREADY_ENDED   ErrorCode = "MINIGAME_GAME_ALREADY_ENDED"
+	MINIGAME_MODULE_DISABLED      ErrorCode = "MINIGAME_MODULE_DISABLED"
 	// 1.9.4 task-122：悔棋的两个精确语义错误（客户端据此区分「没棋可悔」与「不是你的手」）。
 	MINIGAME_NO_MOVE_TO_UNDO ErrorCode = "MINIGAME_NO_MOVE_TO_UNDO"
 	MINIGAME_NOTHING_TO_UNDO ErrorCode = "MINIGAME_NOTHING_TO_UNDO"
 
 	// M27: VirtualNet module dedicated codes (API 错误码规范 §6.15)
-	VIRTUALNET_NOT_FOUND           ErrorCode = "VIRTUALNET_NOT_FOUND"
-	VIRTUALNET_ALREADY_CONNECTED   ErrorCode = "VIRTUALNET_ALREADY_CONNECTED"
-	VIRTUALNET_NOT_CONNECTED       ErrorCode = "VIRTUALNET_NOT_CONNECTED"
-	VIRTUALNET_SERVICE_UNAVAILABLE ErrorCode = "VIRTUALNET_SERVICE_UNAVAILABLE"
+	VIRTUALNET_NOT_FOUND            ErrorCode = "VIRTUALNET_NOT_FOUND"
+	VIRTUALNET_ALREADY_CONNECTED    ErrorCode = "VIRTUALNET_ALREADY_CONNECTED"
+	VIRTUALNET_NOT_CONNECTED        ErrorCode = "VIRTUALNET_NOT_CONNECTED"
+	VIRTUALNET_SERVICE_UNAVAILABLE  ErrorCode = "VIRTUALNET_SERVICE_UNAVAILABLE"
 	VIRTUALNET_PLATFORM_UNSUPPORTED ErrorCode = "VIRTUALNET_PLATFORM_UNSUPPORTED"
-	VIRTUALNET_PERMISSION_DENIED   ErrorCode = "VIRTUALNET_PERMISSION_DENIED"
+	VIRTUALNET_PERMISSION_DENIED    ErrorCode = "VIRTUALNET_PERMISSION_DENIED"
 
 	// Emoji module dedicated codes (DES-20261002-01 §4.7: B7 自定义服务器表情·轻量版)
 	EMOJI_NOT_FOUND         ErrorCode = "EMOJI_NOT_FOUND"         // 表情不存在
@@ -274,9 +269,16 @@ const (
 	VOICE_USER_KICKED             ErrorCode = "VOICE_USER_KICKED"
 	VOICE_RECORDING_IN_PROGRESS   ErrorCode = "VOICE_RECORDING_IN_PROGRESS"
 	VOICE_RECORDING_NO_PERMISSION ErrorCode = "VOICE_RECORDING_NO_PERMISSION"
+	// VOICE_E2EE_RECORDING_UNSUPPORTED: 加密房间的轨在 LiveKit Egress 侧无法解密
+	// （egress 参与者拿不到客户端密钥），录像只会得到噪声/黑屏，因此直接拒绝
+	// 而不是产出坏录像。见 DES-20261124-01（T-P42-05）/DES-2026-0912-06 §4.6。
+	VOICE_E2EE_RECORDING_UNSUPPORTED ErrorCode = "VOICE_E2EE_RECORDING_UNSUPPORTED"
 	VOICE_STT_UNAVAILABLE         ErrorCode = "VOICE_STT_UNAVAILABLE"
 	VOICE_QUALITY_CHANGE_FAILED   ErrorCode = "VOICE_QUALITY_CHANGE_FAILED"
 	VOICE_NOT_IN_CHANNEL          ErrorCode = "VOICE_NOT_IN_CHANNEL"
+	// VOICE_PARTICIPANT_NOT_FOUND 用于管理动作（静音/踢人）的目标不在语音房间：
+	// 之前的实现无条件成功，导致「踢一个已经离开的人」也被报告为成功。
+	VOICE_PARTICIPANT_NOT_FOUND ErrorCode = "VOICE_PARTICIPANT_NOT_FOUND"
 
 	// Screen Share extended codes
 	SCREEN_SHARE_IN_PROGRESS   ErrorCode = "SCREEN_SHARE_IN_PROGRESS"
@@ -305,24 +307,24 @@ const (
 
 // HTTP status code mapping for each error code
 var statusCodeMap = map[ErrorCode]int{
-	AUTH_INVALID_CREDENTIALS:    http.StatusUnauthorized,
-	AUTH_TOKEN_MISSING:          http.StatusUnauthorized,
-	AUTH_TOKEN_INVALID:          http.StatusUnauthorized,
-	AUTH_TOKEN_EXPIRED:          http.StatusUnauthorized,
-	AUTH_UNAUTHORIZED:           http.StatusUnauthorized,
-	AUTH_FORBIDDEN:              http.StatusForbidden,
-	AUTH_SERVER_NOT_INITIALIZED: http.StatusServiceUnavailable,
-	AUTH_CSRF_TOKEN_MISSING:     http.StatusForbidden,
-	AUTH_CSRF_TOKEN_INVALID:     http.StatusForbidden,
-	AUTH_USER_EXISTS:            http.StatusConflict,
-	AUTH_EMAIL_EXISTS:           http.StatusConflict,
-	AUTH_EMAIL_ALREADY_EXISTS:   http.StatusConflict,
-	AUTH_ACCOUNT_LOCKED:         http.StatusTooManyRequests,
-	AUTH_ACCOUNT_LOCK_NOTIFY:    http.StatusTooManyRequests,
-	AUTH_PASSWORD_BREACHED:      http.StatusUnprocessableEntity,
-	AUTH_PASSWORD_REUSED:        http.StatusBadRequest,
-	AUTH_USER_DISABLED:          http.StatusForbidden,
-	AUTH_USER_NOT_FOUND:         http.StatusNotFound,
+	AUTH_INVALID_CREDENTIALS:         http.StatusUnauthorized,
+	AUTH_TOKEN_MISSING:               http.StatusUnauthorized,
+	AUTH_TOKEN_INVALID:               http.StatusUnauthorized,
+	AUTH_TOKEN_EXPIRED:               http.StatusUnauthorized,
+	AUTH_UNAUTHORIZED:                http.StatusUnauthorized,
+	AUTH_FORBIDDEN:                   http.StatusForbidden,
+	AUTH_SERVER_NOT_INITIALIZED:      http.StatusServiceUnavailable,
+	AUTH_CSRF_TOKEN_MISSING:          http.StatusForbidden,
+	AUTH_CSRF_TOKEN_INVALID:          http.StatusForbidden,
+	AUTH_USER_EXISTS:                 http.StatusConflict,
+	AUTH_EMAIL_EXISTS:                http.StatusConflict,
+	AUTH_EMAIL_ALREADY_EXISTS:        http.StatusConflict,
+	AUTH_ACCOUNT_LOCKED:              http.StatusTooManyRequests,
+	AUTH_ACCOUNT_LOCK_NOTIFY:         http.StatusTooManyRequests,
+	AUTH_PASSWORD_BREACHED:           http.StatusUnprocessableEntity,
+	AUTH_PASSWORD_REUSED:             http.StatusBadRequest,
+	AUTH_USER_DISABLED:               http.StatusForbidden,
+	AUTH_USER_NOT_FOUND:              http.StatusNotFound,
 	AUTH_RESET_TOKEN_INVALID:         http.StatusForbidden,
 	AUTH_RESET_TOKEN_EXPIRED:         http.StatusForbidden,
 	AUTH_RESET_TOKEN_USED:            http.StatusForbidden,
@@ -351,12 +353,12 @@ var statusCodeMap = map[ErrorCode]int{
 	VOICE_LIVEKIT_ERROR:       http.StatusServiceUnavailable,
 	VOICE_SERVICE_UNAVAILABLE: http.StatusServiceUnavailable,
 
-	BOT_NOT_FOUND:            http.StatusNotFound,
-	BOT_QUEUE_FULL:           http.StatusConflict,
-	BOT_TTS_CONSENT_REQUIRED: http.StatusForbidden,
-	BOT_NETEASE_API_ERROR:    http.StatusServiceUnavailable,
+	BOT_NOT_FOUND:                     http.StatusNotFound,
+	BOT_QUEUE_FULL:                    http.StatusConflict,
+	BOT_TTS_CONSENT_REQUIRED:          http.StatusForbidden,
+	BOT_NETEASE_API_ERROR:             http.StatusServiceUnavailable,
 	BOT_NETEASE_VERIFICATION_REQUIRED: http.StatusConflict,
-	BOT_TTS_NOT_CONFIGURED:   http.StatusServiceUnavailable,
+	BOT_TTS_NOT_CONFIGURED:            http.StatusServiceUnavailable,
 
 	FILE_TOO_LARGE:     http.StatusRequestEntityTooLarge,
 	FILE_INVALID_TYPE:  http.StatusUnsupportedMediaType,
@@ -399,9 +401,6 @@ var statusCodeMap = map[ErrorCode]int{
 	VOICE_ROOM_FULL:           http.StatusConflict,
 	VOICE_ALREADY_IN_ROOM:     http.StatusConflict,
 	VOICE_QUALITY_UNAVAILABLE: http.StatusBadRequest,
-	VOICE_E2EE_REQUIRED:       http.StatusForbidden,
-
-	VOICE_E2EE_RECORDING_UNSUPPORTED: http.StatusForbidden,
 
 	BOT_NOT_PLAYING:       http.StatusBadRequest,
 	BOT_NO_NEXT_TRACK:     http.StatusBadRequest,
@@ -521,9 +520,11 @@ var statusCodeMap = map[ErrorCode]int{
 	VOICE_USER_KICKED:             http.StatusForbidden,
 	VOICE_RECORDING_IN_PROGRESS:   http.StatusConflict,
 	VOICE_RECORDING_NO_PERMISSION: http.StatusForbidden,
+	VOICE_E2EE_RECORDING_UNSUPPORTED: http.StatusForbidden,
 	VOICE_STT_UNAVAILABLE:         http.StatusServiceUnavailable,
 	VOICE_QUALITY_CHANGE_FAILED:   http.StatusBadRequest,
 	VOICE_NOT_IN_CHANNEL:          http.StatusBadRequest,
+	VOICE_PARTICIPANT_NOT_FOUND:   http.StatusNotFound,
 
 	SCREEN_SHARE_IN_PROGRESS:   http.StatusConflict,
 	SCREEN_SHARE_NO_PERMISSION: http.StatusForbidden,
@@ -704,24 +705,24 @@ func JSONError(c *gin.Context, err error) {
 // Keep ErrorCode in English for programmatic handling; only the message is localized.
 var ChineseMessages = map[ErrorCode]string{
 	// Auth
-	AUTH_INVALID_CREDENTIALS:    "邮箱或密码错误，请检查后重试",
-	AUTH_TOKEN_MISSING:          "登录信息缺失，请重新登录",
-	AUTH_TOKEN_INVALID:          "登录信息无效，请重新登录",
-	AUTH_TOKEN_EXPIRED:          "登录已过期，请重新登录",
-	AUTH_UNAUTHORIZED:           "请先登录后再进行操作",
-	AUTH_FORBIDDEN:              "你没有权限执行此操作",
-	AUTH_SERVER_NOT_INITIALIZED: "服务器尚未初始化，请联系管理员",
-	AUTH_CSRF_TOKEN_MISSING:     "安全验证失败，请刷新页面后重试",
-	AUTH_CSRF_TOKEN_INVALID:     "安全验证失败，请刷新页面后重试",
-	AUTH_USER_EXISTS:            "该用户名已被使用，请更换后重试",
-	AUTH_EMAIL_EXISTS:           "该邮箱已被注册，请直接登录或找回密码",
-	AUTH_EMAIL_ALREADY_EXISTS:   "该邮箱已被注册，请直接登录或找回密码",
-	AUTH_ACCOUNT_LOCKED:         "账号已被锁定，请30分钟后再试或联系管理员",
-	AUTH_ACCOUNT_LOCK_NOTIFY:    "账号因多次失败已锁定，已发送邮件通知",
-	AUTH_PASSWORD_BREACHED:      "该密码已在泄露事件中出现，请更换更安全的密码",
-	AUTH_PASSWORD_REUSED:        "新密码不能与最近使用的历史密码重复",
-	AUTH_USER_DISABLED:          "用户已被禁用，请联系管理员",
-	AUTH_USER_NOT_FOUND:         "用户不存在",
+	AUTH_INVALID_CREDENTIALS:         "邮箱或密码错误，请检查后重试",
+	AUTH_TOKEN_MISSING:               "登录信息缺失，请重新登录",
+	AUTH_TOKEN_INVALID:               "登录信息无效，请重新登录",
+	AUTH_TOKEN_EXPIRED:               "登录已过期，请重新登录",
+	AUTH_UNAUTHORIZED:                "请先登录后再进行操作",
+	AUTH_FORBIDDEN:                   "你没有权限执行此操作",
+	AUTH_SERVER_NOT_INITIALIZED:      "服务器尚未初始化，请联系管理员",
+	AUTH_CSRF_TOKEN_MISSING:          "安全验证失败，请刷新页面后重试",
+	AUTH_CSRF_TOKEN_INVALID:          "安全验证失败，请刷新页面后重试",
+	AUTH_USER_EXISTS:                 "该用户名已被使用，请更换后重试",
+	AUTH_EMAIL_EXISTS:                "该邮箱已被注册，请直接登录或找回密码",
+	AUTH_EMAIL_ALREADY_EXISTS:        "该邮箱已被注册，请直接登录或找回密码",
+	AUTH_ACCOUNT_LOCKED:              "账号已被锁定，请30分钟后再试或联系管理员",
+	AUTH_ACCOUNT_LOCK_NOTIFY:         "账号因多次失败已锁定，已发送邮件通知",
+	AUTH_PASSWORD_BREACHED:           "该密码已在泄露事件中出现，请更换更安全的密码",
+	AUTH_PASSWORD_REUSED:             "新密码不能与最近使用的历史密码重复",
+	AUTH_USER_DISABLED:               "用户已被禁用，请联系管理员",
+	AUTH_USER_NOT_FOUND:              "用户不存在",
 	AUTH_RESET_TOKEN_INVALID:         "重置链接无效",
 	AUTH_RESET_TOKEN_EXPIRED:         "重置链接已过期，请重新申请",
 	AUTH_RESET_TOKEN_USED:            "重置链接已使用，请重新申请",
@@ -754,12 +755,12 @@ var ChineseMessages = map[ErrorCode]string{
 	VOICE_SERVICE_UNAVAILABLE: "语音服务暂时不可用，请稍后重试",
 
 	// Bot
-	BOT_NOT_FOUND:            "音乐机器人未在该频道启用",
-	BOT_QUEUE_FULL:           "播放队列已满，请稍后再添加",
-	BOT_TTS_CONSENT_REQUIRED: "使用语音合成前需要先同意使用条款",
-	BOT_NETEASE_API_ERROR:    "音乐服务暂时不可用，请稍后重试",
+	BOT_NOT_FOUND:                     "音乐机器人未在该频道启用",
+	BOT_QUEUE_FULL:                    "播放队列已满，请稍后再添加",
+	BOT_TTS_CONSENT_REQUIRED:          "使用语音合成前需要先同意使用条款",
+	BOT_NETEASE_API_ERROR:             "音乐服务暂时不可用，请稍后重试",
 	BOT_NETEASE_VERIFICATION_REQUIRED: "网易云要求完成安全验证，请使用二维码登录验证或暂时改用本地上传",
-	BOT_TTS_NOT_CONFIGURED:   "TTS 模型未配置，请联系管理员部署模型文件",
+	BOT_TTS_NOT_CONFIGURED:            "TTS 模型未配置，请联系管理员部署模型文件",
 
 	// File
 	FILE_TOO_LARGE:     "文件过大，请上传不超过限制大小的文件",
@@ -811,9 +812,6 @@ var ChineseMessages = map[ErrorCode]string{
 	VOICE_ROOM_FULL:           "语音频道人数已满",
 	VOICE_ALREADY_IN_ROOM:     "你已经在另一个语音频道中，请先离开当前频道",
 	VOICE_QUALITY_UNAVAILABLE: "该音质设置当前不可用",
-	VOICE_E2EE_REQUIRED:       "该房间需要端到端加密，请更新客户端版本",
-
-	VOICE_E2EE_RECORDING_UNSUPPORTED: "该语音频道已启用端到端加密，加密房间不支持服务端录音",
 
 	BOT_NOT_PLAYING:       "当前没有正在播放的歌曲",
 	BOT_NO_NEXT_TRACK:     "已经是最后一首了",
@@ -939,9 +937,11 @@ var ChineseMessages = map[ErrorCode]string{
 	VOICE_USER_KICKED:             "你已被管理员移出语音频道",
 	VOICE_RECORDING_IN_PROGRESS:   "该频道正在录制中",
 	VOICE_RECORDING_NO_PERMISSION: "你没有权限操作录制",
+	VOICE_E2EE_RECORDING_UNSUPPORTED: "该语音频道已启用端到端加密，加密房间不支持服务端录音",
 	VOICE_STT_UNAVAILABLE:         "语音转文字服务暂不可用",
 	VOICE_QUALITY_CHANGE_FAILED:   "语音音质设置失败",
 	VOICE_NOT_IN_CHANNEL:          "你不在该语音频道中",
+	VOICE_PARTICIPANT_NOT_FOUND:   "目标用户不在该语音频道中，可能已经离开",
 
 	SCREEN_SHARE_IN_PROGRESS:   "该频道正在有人共享屏幕",
 	SCREEN_SHARE_NO_PERMISSION: "你没有权限共享屏幕",

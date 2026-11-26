@@ -8,9 +8,14 @@ import (
 )
 
 // RealtimeRoomStat 是单个语音房间的实时人数统计（M2 观测性）。
+// T-P3C-07 扩展：三字段来自 voice 侧媒体统计快照（SetMediaStatsProvider 注入，
+// 未注入时恒 0——旧测试路径与 LiveKit 未部署环境回归）。
 type RealtimeRoomStat struct {
-	RoomID           string `json:"roomId"`
-	ParticipantCount int    `json:"participantCount"`
+	RoomID                string  `json:"roomId"`
+	ParticipantCount      int     `json:"participantCount"`
+	PublishVideoKbps      uint32  `json:"publishVideoKbps"`
+	SubscribedVideoLayers uint32  `json:"subscribedVideoLayers"`
+	PacketLossPct         float64 `json:"packetLossPct"`
 }
 
 // RealtimeMetrics 是 GET /api/admin/metrics/realtime 的响应体。字段命名与
@@ -61,6 +66,21 @@ func (s *Service) GetRealtimeMetrics() (*RealtimeMetrics, error) {
 		})
 	}
 	metrics.VoiceRooms = len(metrics.Rooms)
+
+	// T-P3C-07：合并 voice 侧媒体统计快照（按 RoomID；房间无媒体活动时三字段为 0）。
+	if s.mediaStatsProvider != nil {
+		byRoom := make(map[string]int, len(metrics.Rooms))
+		for i := range metrics.Rooms {
+			byRoom[metrics.Rooms[i].RoomID] = i
+		}
+		for _, row := range s.mediaStatsProvider() {
+			if idx, ok := byRoom[row.RoomID]; ok {
+				metrics.Rooms[idx].PublishVideoKbps = row.PublishVideoKbps
+				metrics.Rooms[idx].SubscribedVideoLayers = row.SubscribedVideoLayers
+				metrics.Rooms[idx].PacketLossPct = row.PacketLossPct
+			}
+		}
+	}
 
 	// 进行中屏幕共享（与 screenshare 仓储 GetActiveByChannelID 同口径）。
 	var shareCount int64

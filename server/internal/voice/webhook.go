@@ -25,26 +25,43 @@ func isBotIdentity(id string) bool {
 		strings.HasPrefix(id, "bot-sfx-")
 }
 
-// isVirtualIdentity reports whether an identity is a bot or a screenshare virtual
-// identity ({uid}:share)。虚身份由屏幕共享原生模块使用，与 renderer 主身份共存于
-// 同一房间：不写参与者表、不触发出入音效，避免成员列表/音效被双连接污染。
+// isVirtualIdentity reports whether an identity is a bot or a virtual audio/screen
+// identity ({uid}:share / {uid}:voice-native / {uid}:nae)。虚身份由原生模块（屏幕
+// 共享轨、原生音频轨）使用，与 renderer 主身份共存于同一房间：不写参与者表、不触发
+// 出入音效，避免成员列表出现查不到用户的幽灵成员、音效被双连接重复触发。
 func isVirtualIdentity(id string) bool {
 	if isBotIdentity(id) {
 		return true
 	}
-	// {uid}:share 虚身份（uid 为 idgen 生成的无冒号 ID）
-	if strings.HasSuffix(id, ShareIdentitySuffix) {
-		prefix := strings.TrimSuffix(id, ShareIdentitySuffix)
-		return prefix != "" && !strings.HasPrefix(prefix, "bot-")
+	// 逐个剥离已知虚身份后缀：能剥出非空、非 bot 前缀的 uid 才算虚身份
+	// （uid 为 idgen 生成的无冒号 ID，故 "uid:share" / "uid:voice-native" 可区分）。
+	for _, suffix := range virtualIdentitySuffixes() {
+		if strings.HasSuffix(id, suffix) {
+			prefix := strings.TrimSuffix(id, suffix)
+			return prefix != "" && !strings.HasPrefix(prefix, "bot-")
+		}
 	}
 	return false
 }
 
-// normalizeIdentity 剥离 :share 后缀，返回真实 uid；非虚身份原样返回。
+// virtualIdentitySuffixes 返回所有需要过滤的虚身份后缀。集中一处便于与
+// service.go 的签发侧（ShareIdentitySuffix / VoiceIdentitySuffix）保持同步。
+// T-P42-03 身份收口：{uid}:nae 从未签发（ReservedNativeAudioIdentitySuffix 已
+// Deprecated），移出过滤面；:share 兼容期旧客户端保留过滤。
+func virtualIdentitySuffixes() []string {
+	return []string{ShareIdentitySuffix, VoiceIdentitySuffix} //nolint:staticcheck // SA1019 ShareIdentitySuffix 兼容期
+}
+
+// normalizeIdentity 剥离虚身份后缀，返回真实 uid；非虚身份原样返回。
 // track_published/unpublished 的 is_screen_sharing 状态必须落在真实用户行上，
 // 否则双轨发布时观看端永远看不到"正在共享"。
 func normalizeIdentity(id string) string {
-	return strings.TrimSuffix(id, ShareIdentitySuffix)
+	for _, suffix := range virtualIdentitySuffixes() {
+		if strings.HasSuffix(id, suffix) {
+			return strings.TrimSuffix(id, suffix)
+		}
+	}
+	return id
 }
 
 // WebhookEvent represents a LiveKit webhook event
@@ -358,6 +375,8 @@ func (h *Handler) handleRoomFinished(event *WebhookEvent) {
 	if roomID == "" {
 		return
 	}
+	// T-P3C-06：房间销毁同步清媒体统计快照（防 map 泄漏）。
+	h.service.clearRoomMediaStats(event.Room.Name)
 	// 软删除：标记所有活跃参与者为已离开
 	var room model.VoiceRoom
 	if err := h.db.First(&room, "id = ?", roomID).Error; err == nil {

@@ -103,6 +103,25 @@ func (h *Handler) forfeit1v1(session *model.MinigameSession, winnerID, loserID, 
 	return true
 }
 
+// persistPresence 把心跳表写回 session.State（乐观锁）。
+// 返回 false 表示本轮没有写入成功（并发动作抢先更新了 state），调用方应直接跳过本轮判定。
+func (h *Handler) persistPresence(session *model.MinigameSession, state map[string]interface{}, presence map[string]int64) bool {
+	raw := make(map[string]interface{}, len(presence))
+	for uid, ms := range presence {
+		raw[uid] = ms
+	}
+	state[presenceKey] = raw
+	prev := session.State
+	session.State = marshalState(state)
+	if err := h.persistSessionState(session, prev); err != nil {
+		// 乐观锁冲突属正常竞态；必须留痕，不能静默吞掉（规则 1）。
+		log.Printf("[minigames] 写回心跳基线失败 session=%s: %v", session.ID, err)
+		session.State = prev
+		return false
+	}
+	return true
+}
+
 // applyDisconnectForfeit 检查 1v1 对局是否有人超过宽限期未心跳；有则判负并返回 true。
 // 由 tickTimedGames 每 2s 调用一次。
 func (h *Handler) applyDisconnectForfeit(session *model.MinigameSession, now time.Time) bool {
@@ -115,23 +134,30 @@ func (h *Handler) applyDisconnectForfeit(session *model.MinigameSession, now tim
 	}
 	state := parseState(session.State)
 	presence := presenceOf(state)
-	if len(presence) == 0 {
-		// 没有心跳数据（升级前创建的对局）：以「现在」为基线，避免立刻误判，
-		// 下一轮起才开始计时。
-		updated := false
-		for _, p := range players {
-			if uid, _ := p["userId"].(string); uid != "" {
-				updated = touchPresence(state, uid, now) || updated
-			}
+	nowMs := now.UnixMilli()
+	graceMs := disconnectGrace.Milliseconds()
+
+	// T6-C2：每个玩家都必须有计时起点。
+	// 旧实现「presence 里没有该玩家就 continue」，导致从不轮询 GetState 的挂机者永不超时：
+	// curl 挂机即胜，两个账号互相挂机还能循环刷胜场。
+	// 这里给首见玩家补一个「现在」基线（本轮不判负），之后按正常宽限期推进。
+	seeded := false
+	for _, p := range players {
+		uid, _ := p["userId"].(string)
+		if uid == "" {
+			continue
 		}
-		if updated {
-			prev := session.State
-			session.State = marshalState(state)
-			_ = h.persistSessionState(session, prev)
+		if _, ok := presence[uid]; ok {
+			continue
 		}
+		presence[uid] = nowMs
+		seeded = true
+	}
+	if seeded && !h.persistPresence(session, state, presence) {
 		return false
 	}
-	graceMs := disconnectGrace.Milliseconds()
+
+	stale := make([]int, 0, 2)
 	for i, p := range players {
 		uid, _ := p["userId"].(string)
 		if uid == "" {
@@ -139,16 +165,36 @@ func (h *Handler) applyDisconnectForfeit(session *model.MinigameSession, now tim
 		}
 		last, ok := presence[uid]
 		if !ok {
-			continue // 缺心跳的玩家视为下一轮才开始计时
-		}
-		if now.UnixMilli()-last <= graceMs {
 			continue
 		}
-		other, _ := players[1-i]["userId"].(string)
-		if other == "" {
-			return false
+		if nowMs-last > graceMs {
+			stale = append(stale, i)
 		}
-		return h.forfeit1v1(session, other, uid, "disconnect_timeout")
 	}
-	return false
+	if len(stale) == 0 {
+		return false
+	}
+	if len(stale) > 1 {
+		// T6-C1：双方同时超时（典型场景：服务端重启后 presence 时间戳整体过期）。
+		// 旧实现按遍历顺序把 players[0]（房主）先判负，等于房主白送一负。
+		// 这里重置双方基线、不判负；双方都真掉线的对局由 cleanupStaleRooms 的
+		// 「playing 2 小时无动作」回收兜底（handler.go:1245）。
+		for _, i := range stale {
+			if uid, _ := players[i]["userId"].(string); uid != "" {
+				presence[uid] = nowMs
+			}
+		}
+		if h.persistPresence(session, state, presence) {
+			log.Printf("[minigames] 1v1 双方同时断线超时，重置心跳基线不判负 session=%s game=%s",
+				session.ID, session.GameType)
+		}
+		return false
+	}
+	i := stale[0]
+	uid, _ := players[i]["userId"].(string)
+	other, _ := players[1-i]["userId"].(string)
+	if uid == "" || other == "" {
+		return false
+	}
+	return h.forfeit1v1(session, other, uid, "disconnect_timeout")
 }

@@ -238,8 +238,7 @@ paths:
     post:
       tags: [Authentication]
       summary: 刷新访问令牌
-      description: 使用刷新令牌获取新的访问令牌。S-2 多设备标识：请求体可携带设备信息，
-        轮换后的会话行更新设备字段并推进 lastActiveAt；未携带时继承旧会话的设备字段。
+      description: 使用刷新令牌获取新的访问令牌。S-2 多设备标识：请求体可携带设备信息， 轮换后的会话行更新设备字段并推进 lastActiveAt；未携带时继承旧会话的设备字段。
       security:
       - BearerAuth: []
       - CookieAuth: []
@@ -950,13 +949,31 @@ paths:
     delete:
       tags: [Channels]
       summary: 删除频道
-      description: 删除指定频道及其所有消息。仅管理员可删除。
+      description: |-
+        删除指定频道及其所有消息，并向该空间的全部在线成员广播 `channel_deleted` 事件
+        （payload: `{channelId, spaceId, name, type}`；送达范围为空间成员）。
+        若频道绑定了语音房间，服务端还会尽力清理对应 LiveKit 房间——清理失败只记录
+        日志，不影响删除结果（接口仍返回 200）。仅管理员可删除。
       security:
       - BearerAuth: []
       - CookieAuth: []
       responses:
-        '204':
-          description: 删除成功
+        '200':
+          description: 删除成功（旧版文档误写 204，实际一直返回 200）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: string
+                    example: OK
+                  data:
+                    type: object
+                    properties:
+                      message:
+                        type: string
+                        example: channel deleted
         '404':
           description: 频道不存在
           content:
@@ -2317,6 +2334,9 @@ paths:
                           properties:
                             roomId: {type: string, description: 语音房间 ID（voice_rooms.id）}
                             participantCount: {type: integer, description: 在房成员数（left_at IS NULL）}
+                            publishVideoKbps: {type: integer, description: 房间视频发布码率 kbps（T-P3C-06 媒体统计快照，无媒体活动时 0）}
+                            subscribedVideoLayers: {type: integer, description: Σ参与者视频轨 Layers 数（非 simulcast 单轨=1；无媒体活动时 0）}
+                            packetLossPct: {type: number, format: float, description: 房间丢包率百分比（媒体统计快照；无媒体活动时 0）}
                       onlineUsers: {type: integer, description: 在线用户数（去重，Hub 连接态）}
                       activeScreenshares: {type: integer, description: 进行中的屏幕共享会话数（active = true）}
                       voiceRooms: {type: integer, description: 语音房间数（= rooms 长度，冗余字段便于直读）}
@@ -2328,6 +2348,9 @@ paths:
                       rooms:
                       - roomId: vr_01HXXXXXXX
                         participantCount: 3
+                        publishVideoKbps: 1188
+                        subscribedVideoLayers: 1
+                        packetLossPct: 0.4
                       onlineUsers: 12
                       activeScreenshares: 1
                       voiceRooms: 1
@@ -2928,6 +2951,103 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ServerConfig'
+        '403':
+          description: 无权访问
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                FORBIDDEN:
+                  value:
+                    code: FORBIDDEN
+                    message: 仅管理员可修改设置
+    put:
+      tags: [Admin]
+      summary: 更新服务器配置（结构化字段）
+      description: |
+        结构化配置更新入口（`admin.PUT /config` → UpdateConfig）。与 patch 的自由
+        字段不同，本端点逐字段校验并转发到 service allowlist。T-P3C-02 媒体治理
+        三字段（KV-VER6-01 漂移①同步）：videoMaxBitrateKbps（0=不限或 500–50000）、
+        videoCapEnforced（超限降层巡检是否强制）、videoSourcePolicy
+        （screen_first/game_first/coexist 来源策略）。
+      security:
+      - BearerAuth: []
+      - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                serverName:
+                  type: string
+                  description: 服务器名称（空串忽略）
+                allowRegister:
+                  type: boolean
+                  nullable: true
+                  description: 是否允许注册
+                maxUsers:
+                  type: integer
+                  nullable: true
+                  description: 最大用户数
+                publicAddress:
+                  type: string
+                  description: 公网地址
+                maxFileSize:
+                  type: integer
+                  nullable: true
+                  description: 单文件大小上限（字节，>=0）
+                maxStorageGB:
+                  type: integer
+                  nullable: true
+                  description: 存储总量上限（GB，>=0）
+                apiPort:
+                  type: integer
+                  nullable: true
+                  description: API 端口（1–65535，转发 service allowlist）
+                livekitPort:
+                  type: integer
+                  nullable: true
+                  description: LiveKit 端口（1–65535）
+                vpnPort:
+                  type: integer
+                  nullable: true
+                  description: VPN 端口（1–65535）
+                videoMaxBitrateKbps:
+                  type: integer
+                  nullable: true
+                  description: 视频码率上限 kbps（0=不限，或 500–50000；越界 400）
+                videoCapEnforced:
+                  type: boolean
+                  nullable: true
+                  description: 码率上限是否强制（false=仅告警）
+                videoSourcePolicy:
+                  type: string
+                  enum:
+                  - screen_first
+                  - game_first
+                  - coexist
+                  description: 屏幕共享/游戏来源抢占策略（screen_first=共享优先，game_first=游戏优先，coexist=共存；空串忽略）
+      responses:
+        '200':
+          description: 配置更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerConfig'
+        '400':
+          description: 字段校验失败（端口越界/码率越界/policy 枚举非法等）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                BadRequest:
+                  value:
+                    code: BAD_REQUEST
+                    message: videoMaxBitrateKbps must be 0 or between 500 and 50000
         '403':
           description: 无权访问
           content:
@@ -4857,6 +4977,7 @@ paths:
         `game_start`（房主，从 waiting 开局）、`game_restart`（房主，「再来一局」，重置 state，设计 §15.3.4）、
         `move_made`/`roll_dice`/`move_pawn`/`bid`/`play`/`werewolf_kill`/`seer_check`/`vote`/`next_phase`（各引擎自行声明）。
         日本麻将（`riichi`）：`discard`/`riichi`/`chi`/`pon`/`minkan`/`ankan`/`kakan`/`tsumo`/`ron`/`pass`/`kyushukyuhai`（payload：`{"tiles":["1m"],"called":"5p"}`，规则内核经 `features/minigames/riichi/core` 适配）。
+        斗地主（`doudizhu`，1.9.6-A1）：`bid`（payload `{"score":0|1|2|3}`，0=不叫；**只有严格高于当前最高叫分才算抢到地主**，低分不得覆盖高分；三人叫完即确定地主并翻明底牌进入 `play`；叫分阶段 30 秒超时由服务端自动「不叫」托管）、`play`（payload `{"cards":[{"rank":3,"suit":"♠","value":"3"}]}`；服务端校验牌型与归属，**不采信客户端声明的 `multiplier`/`bombs`/`rockets`**）。
         联机棋类（`xiangqi`/`gobang`，1.9.4）对局控制，payload 传 `{}`：
         `resign` 认输（对手获胜并写结算历史；已结束房间重复提交幂等返回 200，不重复结算）；
         `draw_offer`/`draw_accept`/`draw_reject` 求和双确认（接受即和棋并写历史，发起后 60 秒无响应视为拒绝）；
@@ -4926,6 +5047,12 @@ paths:
             会话状态。按调用者身份分流视角（服务端脱敏，客户端无需二次过滤）：
             - 玩家视角 = 本座位 `views[seat]` + 公共信息；非本局玩家/观战者一律走 Spectator 视图；
             - 斗地主：玩家视角 `hands` 仅本人、`handCounts` 给他人张数；观战/非玩家无 `hands`；
+              1.9.6-A1 起另有 `multiplier`（实时倍数，初始 1）、`bombs`/`rockets`（炸弹/王炸次数）、
+              `playCounts`（各家出牌手数，用于春天/反春判定）与终局 `handResult`（结构见 `DoudizhuHandResult`）；
+            - 斗地主底牌可见性：叫分阶段 `bottomCards` **仅保留张数（3 项占位元素）、牌面字段为 JSON 零值**，
+              服务端不暴露真实牌面（M14 同类视角泄露修复）；地主确定（`confirmLandlord`）后牌面改由
+              `revealedBottomCards` 下发完整 3 张，同时 `bottomCards` 清空。客户端据此只画牌背/占位，
+              **不得据 `bottomCards` 中空牌面推断或展示牌面**；`revealedBottomCards` 为空数组时表示尚未翻明。
             - 狼人杀：玩家视角 `roles` 仅本人（狼人另含同阵营狼）、`nightActions` 仅本人可见子集；观战/非玩家无 `roles`/`nightActions`；
             - 日麻（M14/M-1）：玩家分支剥 `snapshot`，其余座位 `closed_tiles`/`drawn`/`legal_actions` 抹除。
         '404': {description: 会话不存在}
@@ -5104,8 +5231,7 @@ paths:
     get:
       tags: [SharedDoc]
       summary: 获取单个共享文档详情（含正文与版本号）
-      description: FIX-20261003-01 NJ-13 新增。列表接口不返回 content/version，
-        客户端打开文档、冲突重载、WS 重连对齐必须走本端点。权限与列表一致：文档须属于请求者当前空间
+      description: FIX-20261003-01 NJ-13 新增。列表接口不返回 content/version， 客户端打开文档、冲突重载、WS 重连对齐必须走本端点。权限与列表一致：文档须属于请求者当前空间
       security: [BearerAuth: [], CookieAuth: []]
       parameters:
       - name: id
@@ -5390,7 +5516,11 @@ paths:
     post:
       tags: [Voice]
       summary: 强制静音/取消静音用户
-      description: 管理员或频道管理员可以强制静音或取消静音某用户。
+      description: |-
+        管理员或频道管理员可以强制静音或取消静音某用户。
+        目标用户不在该语音房间（已离开/从未加入）时返回 404 `VOICE_PARTICIPANT_NOT_FOUND`，
+        不再静默返回成功。`livekitSynced=false` 表示 DB 已生效但 LiveKit 侧未能同步
+        （管理端可提示用户手动重连）。
       security:
       - BearerAuth: []
       - CookieAuth: []
@@ -5418,10 +5548,30 @@ paths:
               schema:
                 type: object
                 properties:
-                  userId:
+                  code:
                     type: string
-                  muted:
-                    type: boolean
+                    example: OK
+                  data:
+                    type: object
+                    properties:
+                      user_id:
+                        type: string
+                      muted:
+                        type: boolean
+                      livekitSynced:
+                        type: boolean
+                        description: false=数据库已生效但 LiveKit 未同步成功（或未配置 LiveKit）
+        '404':
+          description: 目标用户不在该语音房间
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                VOICEParticipantNotFound:
+                  value:
+                    code: VOICE_PARTICIPANT_NOT_FOUND
+                    message: 目标用户不在该语音频道中，可能已经离开
         '403':
           description: 没有权限执行此操作
     parameters:
@@ -5435,7 +5585,10 @@ paths:
     post:
       tags: [Voice]
       summary: 将用户踢出语音频道
-      description: 管理员将某用户强制移出语音频道。
+      description: |-
+        管理员将某用户强制移出语音频道。
+        目标用户不在该语音房间时返回 404 `VOICE_PARTICIPANT_NOT_FOUND`。
+        响应由 204 改为 200 + body：让管理端可见 LiveKit 是否同步成功。
       security:
       - BearerAuth: []
       - CookieAuth: []
@@ -5452,8 +5605,35 @@ paths:
                   type: string
                   description: 语音房间ID
       responses:
-        '204':
-          description: 踢出成功
+        '200':
+          description: 踢出成功（原文档写 204，1.9.6 起改为 200 + body）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: string
+                    example: OK
+                  data:
+                    type: object
+                    properties:
+                      userId:
+                        type: string
+                      livekitSynced:
+                        type: boolean
+                        description: false=数据库已生效但 LiveKit 未同步成功（或未配置 LiveKit）
+        '404':
+          description: 目标用户不在该语音房间
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                VOICEParticipantNotFound:
+                  value:
+                    code: VOICE_PARTICIPANT_NOT_FOUND
+                    message: 目标用户不在该语音频道中，可能已经离开
         '403':
           description: 没有权限执行此操作
 
@@ -5544,574 +5724,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GenericOK'
-  /api/v1/voice/e2ee/key:
-    get:
-      tags:
-      - Voice
-      summary: 获取 E2EE 密钥
-      security:
-      - BearerAuth: []
-      - CookieAuth: []
-      parameters:
-      - name: roomId
-        in: query
-        required: true
-        schema:
-          type: string
-        description: 语音房间ID
-      responses:
-        '200':
-          description: |-
-            OK。双模式：房间已设口令（E2EE 二期）返回 mode=passphrase 与 magic 校验
-            blob（永不返回 key）；未设口令返回 mode=server 与一期服务端分发密钥。
-            旧客户端兼容：无 mode 字段视为 server 模式。
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  mode:
-                    type: string
-                    enum:
-                    - server
-                    - passphrase
-                    description: 密钥协商模式（缺省视为 server，一期兼容）
-                  key:
-                    type: string
-                    description: 服务端分发的 hex 密钥（仅 mode=server 时存在）
-                  magic:
-                    type: string
-                    maxLength: 4096
-                    description: 口令校验 blob（base64(salt12||AES-GCM 密文)，仅 mode=passphrase 时存在；客户端本地用口令派生密钥解密校验）
-  /api/v1/voice/e2ee/passphrase:
-    put:
-      tags:
-      - Voice
-      summary: 设置/清除语音房间口令（E2EE 二期）
-      description: |-
-        仅 OWNER/ADMIN。body {roomId, magic}：magic 非空=启用口令模式（客户端本端
-        PBKDF2 派生后上传的 magic 校验 blob，口令永不出端）；null/空=清除并退回
-        一期 server 模式。口令房禁止录音。
-      security:
-      - BearerAuth: []
-      - CookieAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-              - roomId
-              properties:
-                roomId:
-                  type: string
-                  description: 语音房间ID
-                magic:
-                  type: string
-                  nullable: true
-                  maxLength: 4096
-                  description: magic 校验 blob；null/空 = 清除口令
-      responses:
-        '200':
-          description: 设置/清除成功
-        '403':
-          description: 非 OWNER/ADMIN
-  /api/v1/voice/e2ee/key/rotate:
-    post:
-      tags:
-      - Voice
-      summary: 轮换 E2EE 密钥
-      security:
-      - BearerAuth: []
-      - CookieAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-              - roomId
-              properties:
-                roomId:
-                  type: string
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/status:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    get:
-      tags:
-      - Bots
-      summary: 获取机器人状态
-      security: &id001
-      - BearerAuth: []
-      - CookieAuth: []
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
-  /api/v1/bots/{botId}/queue:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    get:
-      tags:
-      - Bots
-      summary: 获取机器人播放队列
-      security: *id001
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/BotPlayQueue'
-    post:
-      tags:
-      - Bots
-      summary: 添加歌曲到播放队列
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/queue/{id}:
-    parameters:
-    - name: id
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 队列条目ID
-    delete:
-      tags:
-      - Bots
-      summary: 移除队列项
-      security: *id001
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-    patch:
-      tags:
-      - Bots
-      summary: 置顶队列项
-      security: *id001
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/queue/clear:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 清空播放队列
-      security: *id001
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/queue/reorder:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    put:
-      tags:
-      - Bots
-      summary: 重排播放队列
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-              - order
-              properties:
-                order:
-                  type: array
-                  items:
-                    type: string
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/skip:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 跳过当前歌曲
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/previous:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 播放上一首
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/pause:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 暂停播放
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/resume:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 恢复播放
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/seek:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 跳转播放进度
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/playnow:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 立即播放指定歌曲
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/mode:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 设置播放模式
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/volume:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 设置机器人音量
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-              - volume
-              properties:
-                volume:
-                  type: integer
-                  minimum: 0
-                  maximum: 100
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/{botId}/tts:
-    parameters:
-    - name: botId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 机器人ID
-    post:
-      tags:
-      - Bots
-      summary: 机器人 TTS
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/bots/tts/voices:
-    get:
-      tags:
-      - Bots
-      summary: TTS 音色能力发现
-      description: >-
-        返回 TTS 引擎（Sherpa-ONNX）运行时探测的真实音色清单（说话人数来自 ONNX
-        模型元数据，无硬编码）。客户端音色下拉只展示本接口返回的清单；
-        TTS 合成时 voice 参数（voices[].id）在多说话人模型上映射到 speaker id，
-        单说话人模型（当前 vits-melo-tts-zh_en，仅 1 个中文女声）忽略 voice。
-        引擎未初始化/模型缺失时 available=false、voices 为空数组。
-      security: *id001
-      responses:
-        '200':
-          description: 引擎音色能力
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  code:
-                    type: string
-                  data:
-                    type: object
-                    required: [available, engine, numSpeakers, voices]
-                    properties:
-                      available:
-                        type: boolean
-                        description: 引擎是否就绪
-                      engine:
-                        type: string
-                        example: sherpa-onnx
-                      model:
-                        type: string
-                        description: 模型目录名（如 vits-melo-tts-zh_en）
-                      numSpeakers:
-                        type: integer
-                        description: 引擎报告的说话人数；引擎不可用时为 0
-                      voices:
-                        type: array
-                        description: 音色清单；引擎不可用时为空数组
-                        items:
-                          type: object
-                          required: [id, name]
-                          properties:
-                            id:
-                              type: string
-                              description: speaker id 字符串，合成时作为 voice 参数回传
-                            name:
-                              type: string
-                              description: 展示名（单说话人为「默认音色」，多说话人为「音色 N」）
-  /api/v1/bots/upload:
-    post:
-      tags:
-      - Bots
-      summary: 上传音频
-      security: *id001
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
   /api/v1/internal/music-bot/resolve:
     get:
       tags:
@@ -6146,12 +5758,670 @@ paths:
                     type: integer
                     format: int64
                     description: Unix 毫秒；本地上传为 0
+  /api/v1/screenshare/sessions:
+    get:
+      tags:
+      - ScreenShare
+      summary: 获取空间屏幕共享会话列表
+      security: &id001
+      - BearerAuth: []
+      - CookieAuth: []
+      parameters:
+      - name: spaceId
+        in: query
+        required: true
+        schema:
+          type: string
+        description: 空间ID
+      responses:
+        '200':
+          description: 会话列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ScreenShareSession'
+  /api/v1/screenshare/sessions/active:
+    get:
+      tags:
+      - ScreenShare
+      summary: 获取空间活跃屏幕共享会话
+      security: *id001
+      parameters:
+      - name: spaceId
+        in: query
+        required: true
+        schema:
+          type: string
+        description: 空间ID
+      responses:
+        '200':
+          description: 活跃会话列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ScreenShareSession'
+  /api/v1/screenshare/sessions/{sessionId}:
+    parameters:
+    - name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 屏幕共享会话ID
+    get:
+      tags:
+      - ScreenShare
+      summary: 获取屏幕共享会话详情
+      security: *id001
+      responses:
+        '200':
+          description: 会话详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScreenShareSession'
+  /api/v1/screenshare/sessions/{sessionId}/pause:
+    parameters:
+    - name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 屏幕共享会话ID
+    post:
+      tags:
+      - ScreenShare
+      summary: 暂停屏幕共享
+      security: *id001
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/screenshare/sessions/{sessionId}/resume:
+    parameters:
+    - name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 屏幕共享会话ID
+    post:
+      tags:
+      - ScreenShare
+      summary: 恢复屏幕共享
+      security: *id001
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/screenshare/sessions/{sessionId}/policy:
+    parameters:
+    - name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 屏幕共享会话ID
+    post:
+      tags:
+      - ScreenShare
+      summary: 更新屏幕共享观看策略
+      security: *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - viewerPolicy
+              properties:
+                viewerPolicy:
+                  type: string
+                  enum:
+                  - all
+                  - admin_only
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/voice/e2ee/key:
+    get:
+      tags:
+      - Voice
+      summary: 获取房间 E2EE 材料（口令校验 blob）
+      description: passphrase-only：口令房返回 mode=passphrase + magic 校验 blob，绝不返回密钥本体；明文房 magic 为空。成员经空间成员校验。
+      security:
+      - BearerAuth: []
+      - CookieAuth: []
+      parameters:
+      - name: roomId
+        in: query
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/voice/e2ee/passphrase:
+    put:
+      tags:
+      - Voice
+      summary: 设置/清除房间口令
+      description: RequireAdmin（OWNER/ADMIN）。magic 非空=启用口令模式（≤4KB 合法 base64），null/空=清除退回明文房。
+      security:
+      - BearerAuth: []
+      - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - roomId
+              properties:
+                roomId:
+                  type: string
+                magic:
+                  type: string
+                  nullable: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/status:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    get:
+      tags:
+      - Bots
+      summary: 获取机器人状态
+      security: &id002
+      - BearerAuth: []
+      - CookieAuth: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/v1/bots/{botId}/queue:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    get:
+      tags:
+      - Bots
+      summary: 获取机器人播放队列
+      security: *id002
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BotPlayQueue'
+    post:
+      tags:
+      - Bots
+      summary: 添加歌曲到播放队列
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/queue/{id}:
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 队列条目ID
+    delete:
+      tags:
+      - Bots
+      summary: 移除队列项
+      security: *id002
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+    patch:
+      tags:
+      - Bots
+      summary: 置顶队列项
+      security: *id002
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/queue/clear:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 清空播放队列
+      security: *id002
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/queue/reorder:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    put:
+      tags:
+      - Bots
+      summary: 重排播放队列
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - order
+              properties:
+                order:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/skip:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 跳过当前歌曲
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/previous:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 播放上一首
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/pause:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 暂停播放
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/resume:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 恢复播放
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/seek:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 跳转播放进度
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/playnow:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 立即播放指定歌曲
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/mode:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 设置播放模式
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/volume:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 设置机器人音量
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - volume
+              properties:
+                volume:
+                  type: integer
+                  minimum: 0
+                  maximum: 100
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/{botId}/tts:
+    parameters:
+    - name: botId
+      in: path
+      required: true
+      schema:
+        type: string
+      description: 机器人ID
+    post:
+      tags:
+      - Bots
+      summary: 机器人 TTS
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
+  /api/v1/bots/tts/voices:
+    get:
+      tags:
+      - Bots
+      summary: TTS 音色能力发现
+      description: 返回 TTS 引擎（Sherpa-ONNX）运行时探测的真实音色清单（说话人数来自 ONNX 模型元数据，无硬编码）。客户端音色下拉只展示本接口返回的清单；TTS 合成时 voice 参数（voices[].id）在多说话人模型上映射到 speaker id，单说话人模型（当前 vits-melo-tts-zh_en，仅 1 个中文女声）忽略 voice。引擎未初始化/模型缺失时 available=false、voices 为空数组。
+      security: *id002
+      responses:
+        '200':
+          description: 引擎音色能力
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  available:
+                    type: boolean
+                    description: 引擎是否就绪
+                  engine:
+                    type: string
+                    example: sherpa-onnx
+                  model:
+                    type: string
+                    description: 模型目录名（如 vits-melo-tts-zh_en）
+                  numSpeakers:
+                    type: integer
+                    description: 引擎报告的说话人数；引擎不可用时为 0
+                  voices:
+                    type: array
+                    description: 音色清单；引擎不可用时为空数组
+                    items:
+                      type: object
+                      required:
+                      - id
+                      - name
+                      properties:
+                        id:
+                          type: string
+                          description: speaker id 字符串，合成时作为 voice 参数回传
+                        name:
+                          type: string
+                          description: 展示名（单说话人为「默认音色」，多说话人为「音色 N」）
+  /api/v1/bots/upload:
+    post:
+      tags:
+      - Bots
+      summary: 上传音频
+      security: *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericOK'
   /api/v1/bots/uploads:
     get:
       tags:
       - Bots
       summary: 获取上传音频列表
-      security: *id001
+      security: *id002
       responses:
         '200':
           description: OK
@@ -6173,7 +6443,7 @@ paths:
       tags:
       - Bots
       summary: 删除上传音频
-      security: *id001
+      security: *id002
       responses:
         '200':
           description: OK
@@ -6199,7 +6469,7 @@ paths:
       tags:
       - Bots
       summary: 上传音频入队
-      security: *id001
+      security: *id002
       requestBody:
         required: true
         content:
@@ -6219,7 +6489,7 @@ paths:
       tags:
       - Bots
       summary: 创建机器人令牌
-      security: *id001
+      security: *id002
       requestBody:
         required: true
         content:
@@ -6259,7 +6529,7 @@ paths:
       tags:
       - Bots
       summary: 获取空间机器人令牌
-      security: *id001
+      security: *id002
       responses:
         '200':
           description: OK
@@ -6284,7 +6554,7 @@ paths:
       tags:
       - Bots
       summary: 删除机器人令牌
-      security: *id001
+      security: *id002
       responses:
         '200':
           description: OK
@@ -6304,7 +6574,7 @@ paths:
       tags:
       - Bots
       summary: 网易云 API GET 代理
-      security: *id001
+      security: *id002
       responses:
         '200':
           description: OK
@@ -6316,7 +6586,7 @@ paths:
       tags:
       - Bots
       summary: 网易云 API POST 代理
-      security: *id001
+      security: *id002
       requestBody:
         required: true
         content:
@@ -6331,86 +6601,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NeteaseProxyResponse'
-  /api/v1/screenshare/sessions:
-    get:
-      tags:
-      - ScreenShare
-      summary: 获取空间屏幕共享会话列表
-      security: &id002
-      - BearerAuth: []
-      - CookieAuth: []
-      parameters:
-      - name: spaceId
-        in: query
-        required: true
-        schema:
-          type: string
-        description: 空间ID
-      responses:
-        '200':
-          description: 会话列表
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  sessions:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ScreenShareSession'
-  /api/v1/screenshare/sessions/active:
-    get:
-      tags:
-      - ScreenShare
-      summary: 获取空间活跃屏幕共享会话
-      security: *id002
-      parameters:
-      - name: spaceId
-        in: query
-        required: true
-        schema:
-          type: string
-        description: 空间ID
-      responses:
-        '200':
-          description: 活跃会话列表
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  sessions:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ScreenShareSession'
-  /api/v1/screenshare/sessions/{sessionId}:
-    parameters:
-    - name: sessionId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 屏幕共享会话ID
-    get:
-      tags:
-      - ScreenShare
-      summary: 获取屏幕共享会话详情
-      security: *id002
-      responses:
-        '200':
-          description: 会话详情
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ScreenShareSession'
-
   /api/v1/screenshare/start:
     post:
       tags:
       - ScreenShare
       summary: 开始屏幕共享
       description: Web 端禁止发起，仅桌面客户端
-      security: *id002
+      security: *id001
       parameters:
       - name: X-Client-Type
         in: header
@@ -6462,13 +6659,12 @@ paths:
                         type: string
         '403':
           description: Web 端禁止发起屏幕共享
-
   /api/v1/screenshare/stop:
     post:
       tags:
       - ScreenShare
       summary: 停止自己的屏幕共享
-      security: *id002
+      security: *id001
       requestBody:
         required: true
         content:
@@ -6487,14 +6683,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GenericOK'
-
   /api/v1/screenshare/force-stop:
     post:
       tags:
       - ScreenShare
       summary: 强制停止屏幕共享
       description: 仅 Owner/Admin 可调用
-      security: *id002
+      security: *id001
       requestBody:
         required: true
         content:
@@ -6513,81 +6708,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GenericOK'
-  /api/v1/screenshare/sessions/{sessionId}/pause:
-    parameters:
-    - name: sessionId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 屏幕共享会话ID
-    post:
-      tags:
-      - ScreenShare
-      summary: 暂停屏幕共享
-      security: *id002
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/screenshare/sessions/{sessionId}/resume:
-    parameters:
-    - name: sessionId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 屏幕共享会话ID
-    post:
-      tags:
-      - ScreenShare
-      summary: 恢复屏幕共享
-      security: *id002
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-  /api/v1/screenshare/sessions/{sessionId}/policy:
-    parameters:
-    - name: sessionId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: 屏幕共享会话ID
-    post:
-      tags:
-      - ScreenShare
-      summary: 更新屏幕共享观看策略
-      security: *id002
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-              - viewerPolicy
-              properties:
-                viewerPolicy:
-                  type: string
-                  enum:
-                  - all
-                  - admin_only
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GenericOK'
-
 components:
   # ═══════════════════════════════════════════════════════════
   # 认证安全定义 (Security Schemes)
@@ -7720,13 +7840,13 @@ components:
           format: date-time
           nullable: true
           description: 恢复时间（null 表示仍活跃）
-          example: null
+          example:
         mutedUntil:
           type: string
           format: date-time
           nullable: true
           description: 静默截止时间（期间同 type 不推 WebSocket）
-          example: null
+          example:
     ModuleStatus:
       type: object
       required:
@@ -8060,7 +8180,6 @@ components:
       - id
       - spaceId
       - liveKitRoom
-      - e2eeEnabled
       - quality
       - createdAt
       - updatedAt
@@ -8083,10 +8202,6 @@ components:
           type: string
           description: LiveKit 房间名
           example: rrt-room-rm_voice001
-        e2eeEnabled:
-          type: boolean
-          description: 是否启用端到端加密
-          example: false
         quality:
           type: string
           enum:
@@ -8104,25 +8219,6 @@ components:
           type: string
           format: date-time
           description: 更新时间
-    E2EEKey:
-      type: object
-      required:
-      - id
-      - roomId
-      - createdAt
-      - updatedAt
-      description: 语音房间端到端加密密钥
-      properties:
-        id:
-          type: string
-        roomId:
-          type: string
-        createdAt:
-          type: string
-          format: date-time
-        updatedAt:
-          type: string
-          format: date-time
     BotToken:
       type: object
       required:
@@ -8321,7 +8417,9 @@ components:
       required:
       - id
       - name
-      - fileSize
+      - url
+      - size
+      - createdBy
       - createdAt
       description: 机器人上传音频
       properties:
@@ -8329,14 +8427,11 @@ components:
           type: string
         name:
           type: string
-        duration:
-          type: integer
-        fileSize:
-          type: integer
-          format: int64
-        mimeType:
+        url:
           type: string
-        uploaderUsername:
+        size:
+          type: integer
+        createdBy:
           type: string
         createdAt:
           type: string
@@ -8476,6 +8571,73 @@ components:
         updatedAt:
           type: string
           format: date-time
+    DoudizhuHandResult:
+      type: object
+      description: |
+        斗地主权威结算（1.9.6-A1）。服务端在 winner 确定时写入会话 state 的 `handResult`，
+        客户端只展示、不得自行计分。倍数来源：底分 = 竞叫最高分（`pendingScore`），
+        倍数 = 2^炸弹数 × 2^王炸数 ×（春天或反春 ? 2 : 1）；得分 = 底分 × 倍数；
+        地主按 `±2×得分`、两农民各按 `∓得分` 计算 `deltas`。
+        春天 = 地主获胜且两位农民一手未出；反春 = 农民获胜且地主只出过一手。
+      required:
+      - winnerId
+      - winnerRole
+      - landlordId
+      - baseScore
+      - bombs
+      - rockets
+      - spring
+      - antiSpring
+      - multiplier
+      - score
+      - deltas
+      - authoritative
+      properties:
+        winnerId:
+          type: string
+          description: 获胜方 userId
+        winnerRole:
+          type: string
+          enum:
+          - landlord
+          - farmers
+          description: 获胜阵营（地主 / 农民）
+        landlordId:
+          type: string
+          description: 本局地主 userId
+        baseScore:
+          type: integer
+          minimum: 1
+          description: 底分（= 竞叫最高分，异常时兜底 1）
+        bombs:
+          type: integer
+          minimum: 0
+          description: 本局炸弹次数（每个 ×2）
+        rockets:
+          type: integer
+          minimum: 0
+          description: 本局王炸次数（每个 ×2，不计入 bombs）
+        spring:
+          type: boolean
+          description: 是否春天（地主获胜且农民一手未出）
+        antiSpring:
+          type: boolean
+          description: 是否反春（农民获胜且地主只出过一手）
+        multiplier:
+          type: integer
+          minimum: 1
+          description: 最终倍数（底分之外的乘数）
+        score:
+          type: integer
+          description: 单份得分（= baseScore × multiplier）
+        deltas:
+          type: object
+          additionalProperties:
+            type: integer
+          description: 各家得分增减（地主 ±2×score，农民 ∓score）
+        authoritative:
+          type: boolean
+          description: 恒为 true，表示分数由服务端权威计算
     GenericOK:
       type: object
       properties:

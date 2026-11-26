@@ -44,13 +44,12 @@ type Config struct {
 	ModelsDir     string `toml:"models_dir"`      // default ./models
 
 	// LiveKit
-	LiveKitAPIKey      string `toml:"livekit_api_key"`
-	LiveKitAPISecret   string `toml:"livekit_api_secret"`
-	LiveKitURL         string `toml:"livekit_url"`          // internal URL for server-side connections (bot player, RoomService)
-	LiveKitPublicURL   string `toml:"livekit_public_url"`   // public URL returned to frontend clients (defaults to LiveKitURL)
-	LiveKitBinaryPath  string `toml:"livekit_binary_path"`  // explicit path to livekit-server executable
-	LiveKitAutoStart   bool   `toml:"livekit_auto_start"`   // default true
-	LiveKitE2EEEnabled bool   `toml:"livekit_e2ee_enabled"` // default false
+	LiveKitAPIKey     string `toml:"livekit_api_key"`
+	LiveKitAPISecret  string `toml:"livekit_api_secret"`
+	LiveKitURL        string `toml:"livekit_url"`         // internal URL for server-side connections (bot player, RoomService)
+	LiveKitPublicURL  string `toml:"livekit_public_url"`  // public URL returned to frontend clients (defaults to LiveKitURL)
+	LiveKitBinaryPath string `toml:"livekit_binary_path"` // explicit path to livekit-server executable
+	LiveKitAutoStart  bool   `toml:"livekit_auto_start"`  // default true
 
 	// FFmpeg (used by music bot and TTS)
 	FFmpegBinaryPath  string `toml:"ffmpeg_binary_path"`  // explicit path to ffmpeg executable; auto-populated when embedded deps are enabled
@@ -110,10 +109,17 @@ type Config struct {
 	AllowedOrigins  []string `toml:"allowed_origins"`
 	LiveKitPort     int      `toml:"livekit_port"`
 	// C-P1-9：LiveKit 媒体端口参数化（同机多实例不冲突；默认 7881/7882）
-	LiveKitTCPPort  int      `toml:"livekit_tcp_port"`
-	LiveKitUDPPort  int      `toml:"livekit_udp_port"`
-	VPNPort         int      `toml:"vpn_port"`
-	DeployMode      string   `toml:"deploy_mode"` // native or docker
+	LiveKitTCPPort int    `toml:"livekit_tcp_port"`
+	LiveKitUDPPort int    `toml:"livekit_udp_port"`
+	VPNPort        int    `toml:"vpn_port"`
+	DeployMode     string `toml:"deploy_mode"` // native or docker
+
+	// P3-c 服务端媒体治理（T-P3C-01）：房间级视频码率上限与来源策略。
+	// VideoMaxBitrateKbps=0 表示不限；enforced=false 时只记录不执行降层；
+	// source_policy ∈ screen_first/game_first/coexist（非法值回落 coexist）。
+	VideoMaxBitrateKbps int    `toml:"video_max_bitrate_kbps"`
+	VideoCapEnforced    bool   `toml:"video_cap_enforced"`
+	VideoSourcePolicy   string `toml:"video_source_policy"`
 
 	// M2: Cookie Secure attribute override (design doc §3.4).
 	// When nil, CookieSecureEnabled() falls back to Env == "production".
@@ -208,6 +214,10 @@ func DefaultConfig() *Config {
 		LiveKitUDPPort:            7882,
 		VPNPort:                   41641,
 		DeployMode:                "native",
+		// T-P3C-01：媒体治理默认值（与 P3 设计「常态 3–6M」口径一致）
+		VideoMaxBitrateKbps: 6000,
+		VideoCapEnforced:    true,
+		VideoSourcePolicy:   "coexist",
 		HIBPTimeout:               5,
 		HIBPAPIURL:                "https://api.pwnedpasswords.com/range/",
 		HIBPEnabled:               true, // C17: default enabled per design doc
@@ -329,8 +339,19 @@ func Load() (*Config, error) {
 			cfg.LiveKitUDPPort = p
 		}
 	}
-	if v := os.Getenv("RRT_LIVEKIT_E2EE_ENABLED"); v != "" {
-		cfg.LiveKitE2EEEnabled = v == "true" || v == "1"
+	// T-P3C-01：媒体治理 env 覆盖（int>0 才生效；policy 非法枚举忽略回落默认）
+	if v := os.Getenv("RRT_VIDEO_MAX_BITRATE_KBPS"); v != "" {
+		if p, err := strconv.Atoi(v); err == nil && p > 0 {
+			cfg.VideoMaxBitrateKbps = p
+		}
+	}
+	if v := os.Getenv("RRT_VIDEO_CAP_ENFORCED"); v != "" {
+		cfg.VideoCapEnforced = v == "true" || v == "1"
+	}
+	if v := os.Getenv("RRT_VIDEO_SOURCE_POLICY"); v != "" {
+		if v == "screen_first" || v == "game_first" || v == "coexist" {
+			cfg.VideoSourcePolicy = v
+		}
 	}
 	// Music Bot Worker
 	if v := os.Getenv("RRT_USE_MUSIC_BOT_WORKER"); v != "" {
@@ -738,7 +759,7 @@ func loadOrGenerateProductionSecrets(cfg *Config) error {
 		log.Printf("WARN: 检测节点 IP 失败，livekit.yaml 渲染将使用占位符: %v", err)
 		nodeIP = "127.0.0.1"
 	}
-		mediaPorts := DefaultLiveKitPorts()
+	mediaPorts := DefaultLiveKitPorts()
 	if cfg.LiveKitTCPPort > 0 {
 		mediaPorts.TCPPort = cfg.LiveKitTCPPort
 	}

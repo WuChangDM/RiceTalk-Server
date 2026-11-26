@@ -65,10 +65,17 @@ type fakeTicker struct{ c *fakeClock }
 func (t *fakeTicker) C() <-chan time.Time { return t.c.tickCh }
 func (t *fakeTicker) Stop()               {}
 
-// waitForCond 轮询等待条件成立，超时 3s 则失败。
+// waitForCondTimeout 是条件轮询的统一等待上限。
+//
+// 1.9.6-E2（TEST-1）：由 3s 提高到 10s。原 3s 在「干净副本首次冷跑 + 杀毒/索引
+// 扫描子进程 + CI 负载」时可能被吃掉（曾有新进程首跑偶发 FAIL、重跑即过），
+// 轮询逻辑本身不变，只是把等待余量放大到不依赖机器瞬时负载。
+const waitForCondTimeout = 10 * time.Second
+
+// waitForCond 轮询等待条件成立，超时 waitForCondTimeout 则失败。
 func waitForCond(t *testing.T, cond func() bool, msg string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(waitForCondTimeout)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -76,6 +83,49 @@ func waitForCond(t *testing.T, cond func() bool, msg string) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatalf("timeout waiting for condition: %s", msg)
+}
+
+// waitSignal 等待一次信号，超时 waitForCondTimeout 则以消息失败。
+//
+// 1.9.6-E2：替代裸 `<-started`。裸接收在 watchdog 未按预期投递信号时会一直挂到
+// `go test` 默认 10 分钟超时 panic（失败信息不可定位），这里改成有界等待 + 明确消息。
+func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(waitForCondTimeout):
+		t.Fatalf("timeout waiting for signal: %s", msg)
+	}
+}
+
+// processExited 判断子进程存活探测通道是否已关闭（与 watchdog 同语义：读取须持锁）。
+func processExited(m *Manager) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.exited == nil {
+		return false
+	}
+	select {
+	case <-m.exited:
+		return true
+	default:
+		return false
+	}
+}
+
+// assertStableFor 在窗口内轮询确认 cond 始终成立，用于「不应发生」的负向断言。
+//
+// 1.9.6-E2：替代固定 `time.Sleep(20ms)`——固定睡眠既可能在慢机器上不够、又可能
+// 在快机器上白等；轮询在条件被破坏时立即失败并给出条件名。
+func assertStableFor(t *testing.T, cond func() bool, window time.Duration, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(window)
+	for time.Now().Before(deadline) {
+		if !cond() {
+			t.Fatalf("condition violated: %s", msg)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 // managerRestartCount 持锁读取 restartCount（watchdog 内部同样持锁写，
@@ -180,7 +230,10 @@ func TestWatchdogGraceWindowSkipsRestartWhileProcessAlive(t *testing.T) {
 		fc.advance(healthCheckInterval)
 		waitForCond(t, func() bool { return atomic.LoadInt32(&hcCalls) >= int32(i) }, "health check tick")
 	}
-	time.Sleep(20 * time.Millisecond) // 让宽限跳过分支执行完
+	// 让宽限跳过分支执行完：窗口内轮询确认始终不重启（替代固定 20ms 睡眠）
+	assertStableFor(t, func() bool {
+		return atomic.LoadInt32(startCalls) == 1 && managerRestartCount(m) == 0
+	}, 100*time.Millisecond, "宽限期内不应重启进程，也不应累计 restartCount")
 
 	if got := atomic.LoadInt32(startCalls); got != 1 {
 		t.Errorf("宽限期内不应重启进程: startCalls = %d, want 1（仅初始启动）", got)
@@ -206,7 +259,7 @@ func TestWatchdogRestartsAfterGraceWindowExpires(t *testing.T) {
 	if err := m.startProcess(); err != nil {
 		t.Fatalf("startProcess: %v", err)
 	}
-	<-started // 排掉初始启动信号，使信号流与调用一一对应
+	waitSignal(t, started, "排掉初始启动信号")
 
 	m.wg.Add(1)
 	go m.watchdog()
@@ -215,7 +268,7 @@ func TestWatchdogRestartsAfterGraceWindowExpires(t *testing.T) {
 	fc.advance(35 * time.Second)
 	waitForCond(t, func() bool { return managerRestartCount(m) == 1 }, "restartCount==1 after grace window")
 	fc.fireAfter()
-	<-started
+	waitSignal(t, started, "重启完成信号")
 
 	if got := atomic.LoadInt32(startCalls); got != 2 {
 		t.Errorf("宽限期满失败应触发一次重启: startCalls = %d, want 2", got)
@@ -316,7 +369,7 @@ func TestWatchdogHealthRecoveryResetsRestartCount(t *testing.T) {
 	if err := m.startProcess(); err != nil {
 		t.Fatalf("startProcess: %v", err)
 	}
-	<-started // 排掉初始启动信号
+	waitSignal(t, started, "排掉初始启动信号")
 
 	m.wg.Add(1)
 	go m.watchdog()
@@ -325,17 +378,20 @@ func TestWatchdogHealthRecoveryResetsRestartCount(t *testing.T) {
 	fc.advance(35 * time.Second)
 	waitForCond(t, func() bool { return managerRestartCount(m) == 1 }, "restart #1")
 	fc.fireAfter()
-	<-started
+	waitSignal(t, started, "重启完成信号")
 	fc.advance(healthCheckInterval)
 	waitForCond(t, func() bool { return managerRestartCount(m) == 2 }, "restart #2")
 	fc.fireAfter()
-	<-started
+	waitSignal(t, started, "重启完成信号")
 
 	// 探活恢复健康 → restartCount 归零
 	atomic.StoreInt32(&hcState, 1)
 	fc.advance(healthCheckInterval)
 	waitForCond(t, func() bool { return atomic.LoadInt32(&hcCalls) >= 3 }, "recovery health check")
-	time.Sleep(20 * time.Millisecond) // 让恢复分支执行完
+	// 让恢复分支执行完：窗口内轮询确认 restartCount 保持 0
+	assertStableFor(t, func() bool {
+		return managerRestartCount(m) == 0
+	}, 100*time.Millisecond, "健康恢复后 restartCount 应保持 0")
 
 	if got := managerRestartCount(m); got != 0 {
 		t.Errorf("健康恢复后 restartCount = %d, want 0", got)
@@ -353,7 +409,7 @@ func TestWatchdogGivesUpAfterMaxRestartAttempts(t *testing.T) {
 	if err := m.startProcess(); err != nil {
 		t.Fatalf("startProcess: %v", err)
 	}
-	<-started // 排掉初始启动信号
+	waitSignal(t, started, "排掉初始启动信号")
 
 	m.wg.Add(1)
 	watchDone := make(chan struct{})
@@ -367,7 +423,7 @@ func TestWatchdogGivesUpAfterMaxRestartAttempts(t *testing.T) {
 	for i := 1; i <= maxRestartAttempts; i++ {
 		waitForCond(t, func() bool { return managerRestartCount(m) == i }, fmt.Sprintf("restart #%d", i))
 		fc.fireAfter()
-		<-started
+		waitSignal(t, started, "重启完成信号")
 		if i < maxRestartAttempts {
 			fc.advance(healthCheckInterval)
 		}

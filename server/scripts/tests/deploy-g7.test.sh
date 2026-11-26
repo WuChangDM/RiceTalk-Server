@@ -58,7 +58,7 @@ assert_contains "$DRY" "── 校验计划 ──" "打印校验计划"
 assert_contains "$DRY" "SHA256SUMS" "声明包内校验文件"
 assert_contains "$DRY" "MANIFEST.txt" "声明内容清单"
 assert_contains "$DRY" "DRY-RUN 结束（未产生任何文件）" "结束语声明零落盘"
-assert_contains "$DRY" "版本: 0.4.3" "版本号从 core/version 解析"
+assert_contains "$DRY" "版本: 0.4.6" "版本号从 core/version 解析"
 
 # ---------- 3. 敏感/垃圾自检全 0（H-5） ----------
 hdr "3. 敏感与垃圾自检（必须全 0）"
@@ -448,6 +448,43 @@ if [[ -n "$_ed_src" && -n "$_fa_src" ]]; then
 else
     bad "未能从 deploy-embedded.sh 抽取 resolve_embedded_deps_value / assert_offline_embedded_deps_safe"
 fi
+
+# ---------- 14. task-188 / DEPLOY-2：Windows 计划任务 72h 上限（创建 + 加固 + 门禁） ----------
+hdr "14. DEPLOY-2: Windows scheduled task must not carry the default PT72H limit"
+WIN_DEPLOY="$SCRIPT_DIR/deploy-windows.ps1"
+WIN_TASKLIB="$SCRIPT_DIR/lib/windows-task.ps1"
+WIN_README="$SCRIPT_DIR/WIN-BUNDLE-README.md"
+
+for f in "$WIN_DEPLOY" "$WIN_TASKLIB" "$WIN_README"; do
+    if [[ -f "$f" ]]; then ok "存在: $(basename "$f")"; else bad "缺少文件: $f"; fi
+done
+
+# 加固库：显式解除 72h 上限 + 电池开关 + 幂等修复入口
+assert_file_has "$WIN_TASKLIB" 'New-ScheduledTaskSettingsSet' "lib: 用 New-ScheduledTaskSettingsSet 构造设置"
+assert_file_has "$WIN_TASKLIB" 'ExecutionTimeLimit \(\[TimeSpan\]::Zero\)' "lib: 显式 ExecutionTimeLimit=[TimeSpan]::Zero（PT0S）"
+assert_file_has "$WIN_TASKLIB" '\-AllowStartIfOnBatteries' "lib: 允许电池启动"
+assert_file_has "$WIN_TASKLIB" '\-DontStopIfGoingOnBatteries' "lib: 电池切换不停止"
+assert_file_has "$WIN_TASKLIB" '\-MultipleInstances IgnoreNew' "lib: 多实例策略 IgnoreNew"
+assert_file_has "$WIN_TASKLIB" 'Set-ScheduledTask' "lib: 已存在任务用 Set-ScheduledTask 幂等修复（不重建）"
+assert_file_has "$WIN_TASKLIB" '^function Register-RidgeTalkTask' "lib: 定义 Register-RidgeTalkTask"
+assert_file_has "$WIN_TASKLIB" '^function Test-RidgeTalkTaskGate' "lib: 定义 Test-RidgeTalkTaskGate 门禁"
+assert_file_has "$WIN_TASKLIB" 'start-server-headless\.cmd' "lib: 生成无窗口启动器（计划任务动作）"
+assert_file_lacks "$WIN_TASKLIB" '-ExecutionTimeLimit[ =]+.PT72H|New-TimeSpan -Hours 72' "lib: 未把 PT72H 写成任务设置（注释可引用）"
+
+# 部署脚本接线：所有创建点走加固库 + 每次部署跑门禁
+assert_file_has "$WIN_DEPLOY" '\[switch\]\$InstallTask' "deploy-windows.ps1: 暴露 -InstallTask"
+assert_file_has "$WIN_DEPLOY" '\[string\]\$TaskName = "RidgeRiceTalk-Server"' "deploy-windows.ps1: 默认任务名 RidgeRiceTalk-Server"
+assert_file_has "$WIN_DEPLOY" 'lib\\windows-task\.ps1|lib/windows-task\.ps1' "deploy-windows.ps1: dot-source 加固库"
+assert_file_has "$WIN_DEPLOY" 'Register-RidgeTalkTask' "deploy-windows.ps1: 调用 Register-RidgeTalkTask 创建/加固"
+assert_file_has "$WIN_DEPLOY" 'Test-RidgeTalkTaskGate' "deploy-windows.ps1: 每次部署执行计划任务门禁"
+assert_file_has "$WIN_DEPLOY" 'ExecutionTimeLimit' "deploy-windows.ps1: 打印 ExecutionTimeLimit 供核对"
+assert_file_lacks "$WIN_DEPLOY" 'ExecutionTimeLimit = "PT72H"|ExecutionTimeLimit = '"'"'PT72H'"'"'' "deploy-windows.ps1: 不残留 PT72H 硬编码"
+
+# 用户可见文档：包内 README 必须写明排障特征与修复命令
+assert_file_has "$WIN_README" 'PT72H' "README-deploy: 说明 72h 上限现象"
+assert_file_has "$WIN_README" '\-InstallTask' "README-deploy: 给出 -InstallTask 修复命令"
+assert_file_has "$WIN_README" '0x41306' "README-deploy: 给出 LastTaskResult 0x41306 排障特征"
+
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

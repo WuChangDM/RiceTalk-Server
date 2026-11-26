@@ -282,6 +282,22 @@ func NewApp(ctx context.Context, cfg *config.Config, exitFunc func(int)) (*App, 
 	sfxService := sfx.NewService(db.DB, cfg, hub)
 	voiceHandler.SetSfxTrigger(sfxService)
 
+	// T-P3C-07：voice 媒体统计快照注入 admin 实时指标（类型转换桥接，
+	// 避免 admin→voice import）。
+	adminSvc.SetMediaStatsProvider(func() []admin.MediaStatsRow {
+		stats := voiceHandler.Service().GetRoomMediaStats()
+		rows := make([]admin.MediaStatsRow, 0, len(stats))
+		for _, st := range stats {
+			rows = append(rows, admin.MediaStatsRow{
+				RoomID:                st.RoomID,
+				PublishVideoKbps:      st.PublishVideoKbps,
+				SubscribedVideoLayers: st.SubscribedVideoLayers,
+				PacketLossPct:         st.PacketLossPct,
+			})
+		}
+		return rows
+	})
+
 	sharedocHandler := sharedoc.NewHandler(db.DB, cfg, hub)
 	scheduleHandler := schedule.NewHandler(db.DB, cfg, hub)
 	minigamesHandler := minigames.NewHandler(db.DB, cfg, hub)
@@ -308,6 +324,10 @@ func NewApp(ctx context.Context, cfg *config.Config, exitFunc func(int)) (*App, 
 	// Clean up any voice participant records that may have been left over from
 	// the previous server run.
 	safeGo(func() { voiceHandler.CleanupOnStartup() }, "voice_startup_cleanup")
+
+	// T-P3C-04：房间级视频码率上限巡检（SFU 超限降层/恢复，15s 一轮）。
+	// LiveKit 未配置时巡检内部静默跳过，无需条件挂载。
+	safeGo(func() { voiceHandler.Service().EnforceVideoCapLoop(backgroundCtx) }, "voice_video_cap")
 
 	// Setup Gin main engine
 	if cfg.Env == "production" {

@@ -1,405 +1,221 @@
 package voice
 
+// T-P42-05（DES-20261124-01）：E2EE passphrase-only 恢复版测试。
+// 裁剪自 2.1.0 旧 e2ee_passphrase_test.go（git a0cbd4c^）：只测 passphrase 模式，
+// server 模式（一期服务端分发密钥）与 rotate 语义已随 2.2.0 下线，不恢复。
+// 本文件聚焦 service 层行为；handler 权限由路由 RequireAdmin 把关（voice_auth_test.go 套路）。
+
 import (
-	"bytes"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"math/rand"
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"ridgericetalk/core/errors"
-	"ridgericetalk/core/idgen"
 	"ridgericetalk/internal/config"
 	"ridgericetalk/internal/model"
-	"ridgericetalk/middleware"
 	"ridgericetalk/tests/testutil"
 )
 
-// DES-20261006-01 §二（E2EE 二期·房间口令/零知识密钥协商）服务端单测。
-// 覆盖四个关键用例：设置 / 清除 / 权限 / 口令房不回 key，
-// 以及口令房 token metadata 门控扩展（e2ee_enabled 与全局开关解耦）。
-
-// makeMagicBlob 造一个结构合法的 magic blob（base64(12B salt || 33B 密文)）。
-// 内容是随机字节即可：服务端只做 base64/长度校验，不解释密文。
+// makeMagicBlob 造一个形如客户端产物的 magic blob（base64(12B salt ‖ 17B 明文 + 16B tag)）。
 func makeMagicBlob(t *testing.T) string {
 	t.Helper()
-	raw := make([]byte, 45) // salt12 + GCM 密文(17B 明文 + 16B tag)
+	raw := make([]byte, 12+17+16)
 	if _, err := rand.Read(raw); err != nil {
-		t.Fatalf("rand failed: %v", err)
+		t.Fatalf("rand: %v", err)
 	}
 	return base64.StdEncoding.EncodeToString(raw)
 }
 
-// setupPassphraseService 建库 + service + 空间/成员/房间，返回常用句柄。
-// 返回值：路由、handler、service（直断言用）、测试房间、成员 userID。
-func setupPassphraseService(t *testing.T) (*gin.Engine, *Handler, *Service, *model.VoiceRoom, string) {
+// setupE2eeService 建库 + 服务 + 空间成员 + 房间（service 层直测形态）。
+func setupE2eeService(t *testing.T) (*Service, *gorm.DB, string, string) {
 	t.Helper()
 	db := testutil.MustSetupTestDB()
-	cfg := config.DefaultConfig()
-	cfg.LiveKitE2EEEnabled = false // 口令房语义必须独立于全局开关
-	h := NewHandler(db, cfg, nil)
-
-	spaceID := idgen.NextString()
-	userID := idgen.NextString()
-	createSpaceAndMembership(t, db, spaceID, userID, middleware.RoleMember)
-
+	svc := NewService(db, config.DefaultConfig(), nil)
+	spaceID := "sp-e2ee"
+	userID := "user-e2ee"
+	createSpaceAndMembership(t, db, spaceID, userID, "member")
 	room := &model.VoiceRoom{
-		ID:      idgen.NextString(),
+		ID:      "room-e2ee",
 		SpaceID: spaceID,
 		Quality: "standard",
 	}
 	if err := db.Create(room).Error; err != nil {
-		t.Fatalf("failed to create voice room: %v", err)
+		t.Fatalf("create room: %v", err)
 	}
-
-	// 路由：注入认证上下文 + 真实 RequireAdmin（与生产防线一致）。
-	// GET key 走 MEMBER（成员可取）；PUT passphrase 挂 OWNER（中间件要求 ADMIN+）。
-	router := gin.New()
-	inject := func(role string) gin.HandlerFunc {
-		return func(c *gin.Context) {
-			c.Set("user_id", userID)
-			c.Set("username", "passphrase-user")
-			c.Set("role", role)
-			c.Next()
-		}
-	}
-	router.GET("/api/v1/voice/e2ee/key", inject(middleware.RoleMember), h.GetE2EEKey)
-	router.PUT("/api/v1/voice/e2ee/passphrase", inject(middleware.RoleOwner), middleware.RequireAdmin(), h.SetE2EEPassphrase)
-	return router, h, h.service, room, userID
+	return svc, db, spaceID, userID
 }
 
-// doPassphraseJSON 发起 JSON 请求并返回 recorder。
-func doPassphraseJSON(t *testing.T, router *gin.Engine, method, path string, body interface{}) *httptest.ResponseRecorder {
+// tokenMetadataField 拆 JWT 解 metadata 里的指定字段（base64.RawURLEncoding，与客户端同口径）。
+func tokenMetadataField(t *testing.T, token, field string) string {
 	t.Helper()
-	var req *http.Request
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			t.Fatalf("marshal body failed: %v", err)
-		}
-		req, _ = http.NewRequest(method, path, bytes.NewReader(b))
-		req.Header.Set("Content-Type", "application/json")
-	} else {
-		req, _ = http.NewRequest(method, path, nil)
-	}
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-	return w
-}
-
-// passphraseResponse 解出标准 data 包装响应。
-func passphraseResponse(t *testing.T, w *httptest.ResponseRecorder) (code string, data map[string]interface{}) {
-	t.Helper()
-	var resp struct {
-		Code string                 `json:"code"`
-		Data map[string]interface{} `json:"data"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal response failed: %v, body: %s", err, w.Body.String())
-	}
-	return resp.Code, resp.Data
-}
-
-// 用例 1：设置口令 → 落库（enabled+magic）且 GET key 进入 passphrase 模式。
-func TestSetE2EEPassphrase(t *testing.T) {
-	router, _, _, room, _ := setupPassphraseService(t)
-	blob := makeMagicBlob(t)
-
-	w := doPassphraseJSON(t, router, "PUT", "/api/v1/voice/e2ee/passphrase",
-		map[string]interface{}{"roomId": room.ID, "magic": blob})
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d, body: %s", w.Code, w.Body.String())
-	}
-	code, data := passphraseResponse(t, w)
-	if code != "OK" {
-		t.Fatalf("expected OK, got %s", code)
-	}
-	if data["passphraseEnabled"] != true {
-		t.Errorf("expected passphraseEnabled=true, got %v", data["passphraseEnabled"])
-	}
-
-	// 落库断言：enabled=true、magic 原样保存（服务端不解码/改写密文）
-	// 注：直接读库需要 db 句柄，这里经 GET key 间接断言（见用例 4），
-	// 并用非法 blob 验证校验逻辑真的在拦。
-	t.Run("invalid blobs rejected", func(t *testing.T) {
-		router2, _, _, room2, _ := setupPassphraseService(t)
-		cases := map[string]string{
-			"not base64":      "!!!not-base64!!!",
-			"too short":       base64.StdEncoding.EncodeToString(make([]byte, 8)),
-			"empty after enc": "",
-		}
-		for name, blob := range cases {
-			w := doPassphraseJSON(t, router2, "PUT", "/api/v1/voice/e2ee/passphrase",
-				map[string]interface{}{"roomId": room2.ID, "magic": blob})
-			if name == "empty after enc" {
-				// 空串 = 清除语义，应 200
-				if w.Code != http.StatusOK {
-					t.Errorf("[%s] expected 200 (clear semantics), got %d", name, w.Code)
-				}
-				continue
-			}
-			if w.Code != http.StatusBadRequest {
-				t.Errorf("[%s] expected 400, got %d, body: %s", name, w.Code, w.Body.String())
-			}
-		}
-		// 超长（>4KB）必须被拒
-		huge := strings.Repeat("A", e2eeMagicMaxBase64Len+8)
-		w := doPassphraseJSON(t, router2, "PUT", "/api/v1/voice/e2ee/passphrase",
-			map[string]interface{}{"roomId": room2.ID, "magic": huge})
-		if w.Code != http.StatusBadRequest {
-			t.Errorf("[too long] expected 400, got %d", w.Code)
-		}
-	})
-}
-
-// 用例 2：清除口令 → 退回一期 server 模式（GET key 回 key）。
-func TestClearE2EEPassphrase(t *testing.T) {
-	router, _, _, room, _ := setupPassphraseService(t)
-	blob := makeMagicBlob(t)
-
-	// 先设置
-	w := doPassphraseJSON(t, router, "PUT", "/api/v1/voice/e2ee/passphrase",
-		map[string]interface{}{"roomId": room.ID, "magic": blob})
-	if w.Code != http.StatusOK {
-		t.Fatalf("setup: expected 200, got %d", w.Code)
-	}
-
-	// null 清除
-	w = doPassphraseJSON(t, router, "PUT", "/api/v1/voice/e2ee/passphrase",
-		map[string]interface{}{"roomId": room.ID, "magic": nil})
-	if w.Code != http.StatusOK {
-		t.Fatalf("clear: expected 200, got %d, body: %s", w.Code, w.Body.String())
-	}
-	_, data := passphraseResponse(t, w)
-	if data["passphraseEnabled"] != false {
-		t.Errorf("expected passphraseEnabled=false after clear, got %v", data["passphraseEnabled"])
-	}
-
-	// 清除后 GET key 应回 server 模式（一期兼容：无 key 记录则现生成）
-	w = doPassphraseJSON(t, router, "GET", "/api/v1/voice/e2ee/key?roomId="+room.ID, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("get key: expected 200, got %d, body: %s", w.Code, w.Body.String())
-	}
-	code, data := passphraseResponse(t, w)
-	if code != "OK" || data["mode"] != E2EEModeServer {
-		t.Fatalf("expected mode=%s after clear, got code=%s data=%v", E2EEModeServer, code, data)
-	}
-	if key, _ := data["key"].(string); key == "" {
-		t.Error("expected non-empty key in server mode after clear")
-	}
-}
-
-// 用例 3：权限——MEMBER 触碰 PUT passphrase 必须 403，ADMIN/OWNER 放行。
-func TestSetE2EEPassphrasePermission(t *testing.T) {
-	db := testutil.MustSetupTestDB()
-	cfg := config.DefaultConfig()
-	h := NewHandler(db, cfg, nil)
-
-	spaceID := idgen.NextString()
-	memberID := idgen.NextString()
-	createSpaceAndMembership(t, db, spaceID, memberID, middleware.RoleMember)
-	room := &model.VoiceRoom{ID: idgen.NextString(), SpaceID: spaceID, Quality: "standard"}
-	if err := db.Create(room).Error; err != nil {
-		t.Fatalf("failed to create voice room: %v", err)
-	}
-
-	newRouter := func(role string) *gin.Engine {
-		r := gin.New()
-		r.PUT("/api/v1/voice/e2ee/passphrase", func(c *gin.Context) {
-			c.Set("user_id", memberID)
-			c.Set("username", "perm-user")
-			c.Set("role", role)
-			c.Next()
-		}, middleware.RequireAdmin(), h.SetE2EEPassphrase)
-		return r
-	}
-
-	blob := makeMagicBlob(t)
-	body := map[string]interface{}{"roomId": room.ID, "magic": blob}
-
-	// MEMBER：403，且房间状态未被改动
-	w := doPassphraseJSON(t, newRouter(middleware.RoleMember), "PUT", "/api/v1/voice/e2ee/passphrase", body)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("member: expected 403, got %d, body: %s", w.Code, w.Body.String())
-	}
-	var stored model.VoiceRoom
-	if err := db.First(&stored, "id = ?", room.ID).Error; err != nil {
-		t.Fatalf("reload room failed: %v", err)
-	}
-	if stored.E2EEPassphraseEnabled || stored.E2EEMagic != "" {
-		t.Error("member request must not modify passphrase state")
-	}
-
-	// ADMIN：放行
-	w = doPassphraseJSON(t, newRouter(middleware.RoleAdmin), "PUT", "/api/v1/voice/e2ee/passphrase", body)
-	if w.Code != http.StatusOK {
-		t.Fatalf("admin: expected 200, got %d, body: %s", w.Code, w.Body.String())
-	}
-
-	// OWNER：放行
-	w = doPassphraseJSON(t, newRouter(middleware.RoleOwner), "PUT", "/api/v1/voice/e2ee/passphrase", body)
-	if w.Code != http.StatusOK {
-		t.Fatalf("owner: expected 200, got %d", w.Code)
-	}
-}
-
-// 用例 4：口令房 GET key 只回 magic，绝不回 key（零知识边界）。
-func TestGetE2EEKeyPassphraseRoomNeverReturnsKey(t *testing.T) {
-	router, _, svc, room, userID := setupPassphraseService(t)
-	blob := makeMagicBlob(t)
-	if err := svc.SetE2EEPassphrase(room.ID, &blob); err != nil {
-		t.Fatalf("set passphrase failed: %v", err)
-	}
-
-	// handler 层 JSON 断言：mode=passphrase、magic 原样、无 key 字段
-	w := doPassphraseJSON(t, router, "GET", "/api/v1/voice/e2ee/key?roomId="+room.ID, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d, body: %s", w.Code, w.Body.String())
-	}
-	code, data := passphraseResponse(t, w)
-	if code != "OK" {
-		t.Fatalf("expected OK, got %s", code)
-	}
-	if data["mode"] != E2EEModePassphrase {
-		t.Fatalf("expected mode=%s, got %v", E2EEModePassphrase, data["mode"])
-	}
-	if data["magic"] != blob {
-		t.Errorf("expected magic blob echoed verbatim, got %v", data["magic"])
-	}
-	if _, hasKey := data["key"]; hasKey {
-		t.Error("passphrase room must never return a key")
-	}
-
-	// 服务层直断言（与 handler 序列化无关）
-	info, err := svc.GetE2EEKey(room.ID, userID)
-	if err != nil {
-		t.Fatalf("service GetE2EEKey failed: %v", err)
-	}
-	if info.Mode != E2EEModePassphrase || info.Magic != blob || info.Key != "" {
-		t.Errorf("unexpected service result: %+v", info)
-	}
-
-	// 一期回归保护：非口令房仍是 server 模式且回 key
-	other := &model.VoiceRoom{ID: idgen.NextString(), SpaceID: room.SpaceID, Quality: "standard"}
-	if err := svc.db.Create(other).Error; err != nil {
-		t.Fatalf("create control room failed: %v", err)
-	}
-	info2, err := svc.GetE2EEKey(other.ID, userID)
-	if err != nil {
-		t.Fatalf("control room GetE2EEKey failed: %v", err)
-	}
-	if info2.Mode != E2EEModeServer || info2.Key == "" {
-		t.Errorf("expected server mode with key for non-passphrase room, got %+v", info2)
-	}
-}
-
-// 门控扩展：全局开关关闭的口令房，token metadata 也必须写 e2ee_enabled=true，
-// 且房间落库的 E2EEEnabled 标记同步为 true（录音守卫等据此拦截）。
-func TestGenerateTokenPassphraseRoomWritesE2EEMetadata(t *testing.T) {
-	db := testutil.MustSetupTestDB()
-	cfg := config.DefaultConfig()
-	cfg.LiveKitE2EEEnabled = false
-	svc := NewService(db, cfg, nil)
-
-	spaceID := idgen.NextString()
-	userID := idgen.NextString()
-	createSpaceAndMembership(t, db, spaceID, userID, middleware.RoleOwner)
-
-	blob := makeMagicBlob(t)
-	room := &model.VoiceRoom{
-		ID:                    idgen.NextString(),
-		SpaceID:               spaceID,
-		Quality:               "standard",
-		E2EEPassphraseEnabled: true,
-		E2EEMagic:             blob,
-	}
-	if err := db.Create(room).Error; err != nil {
-		t.Fatalf("failed to create voice room: %v", err)
-	}
-
-	token, err := svc.GenerateToken(userID, "tester", middleware.RoleOwner, room.ID)
-	if err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-	if !strings.Contains(token, ".") {
-		t.Fatal("expected a JWT-shaped token")
-	}
-
-	var stored model.VoiceRoom
-	if err := db.First(&stored, "id = ?", room.ID).Error; err != nil {
-		t.Fatalf("reload room failed: %v", err)
-	}
-	if !stored.E2EEEnabled {
-		t.Error("passphrase room must be marked E2EEEnabled=true after token generation")
-	}
-
-	// metadata 断言：解 JWT payload（不验签，与客户端 decodeJwtPayload 同口径）
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		t.Fatalf("expected 3-part JWT, got %d", len(parts))
+		t.Fatalf("token not JWT shape: %d parts", len(parts))
 	}
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		t.Fatalf("decode payload failed: %v", err)
+		t.Fatalf("decode payload: %v", err)
 	}
 	var claims struct {
 		Metadata string `json:"metadata"`
 	}
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		t.Fatalf("parse claims failed: %v", err)
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatalf("unmarshal claims: %v", err)
 	}
-	var metadataMap map[string]string
-	if err := json.Unmarshal([]byte(claims.Metadata), &metadataMap); err != nil {
-		t.Fatalf("parse metadata failed: %v", err)
+	if claims.Metadata == "" {
+		return ""
 	}
-	if metadataMap["e2ee_enabled"] != "true" {
-		t.Errorf("expected e2ee_enabled=true in metadata, got %v", metadataMap)
+	var md map[string]string
+	if err := json.Unmarshal([]byte(claims.Metadata), &md); err != nil {
+		t.Fatalf("unmarshal metadata: %v", err)
 	}
+	return md[field]
+}
 
-	// 反向对照：清除口令后（模拟）回到全局关闭语义
-	room.E2EEPassphraseEnabled = false
-	room.E2EEMagic = ""
-	if err := db.Save(room).Error; err != nil {
-		t.Fatalf("clear passphrase failed: %v", err)
+func TestValidateE2EEMagicBlob(t *testing.T) {
+	if err := validateE2EEMagicBlob(""); err == nil {
+		t.Fatal("empty blob must fail")
 	}
-	if _, err := svc.GenerateToken(userID, "tester", middleware.RoleOwner, room.ID); err != nil {
-		t.Fatalf("regen token failed: %v", err)
+	if err := validateE2EEMagicBlob("!!!not-base64!!!"); err == nil {
+		t.Fatal("invalid base64 must fail")
 	}
-	var reloaded model.VoiceRoom
-	if err := db.First(&reloaded, "id = ?", room.ID).Error; err != nil {
-		t.Fatalf("reload room failed: %v", err)
+	// 过短（解码 < 28B）
+	if err := validateE2EEMagicBlob(base64.StdEncoding.EncodeToString(make([]byte, 10))); err == nil {
+		t.Fatal("too-short blob must fail")
 	}
-	if reloaded.E2EEEnabled {
-		t.Error("E2EEEnabled must fall back to global switch (false) after passphrase cleared")
+	// 超长（> 3KB 解码）
+	if err := validateE2EEMagicBlob(base64.StdEncoding.EncodeToString(make([]byte, 4000))); err == nil {
+		t.Fatal("too-large blob must fail")
+	}
+	// 合法：带 padding 与不带 padding 均接受
+	if err := validateE2EEMagicBlob(makeMagicBlob(t)); err != nil {
+		t.Fatalf("valid padded blob rejected: %v", err)
+	}
+	unpadded := strings.TrimRight(makeMagicBlob(t), "=")
+	if err := validateE2EEMagicBlob(unpadded); err != nil {
+		t.Fatalf("valid unpadded blob rejected: %v", err)
 	}
 }
 
-// 口令房同样禁止录音（录音守卫扩展）。
+func TestSetE2EEPassphrase(t *testing.T) {
+	svc, _, _, _ := setupE2eeService(t)
+
+	// 非法 blob 拒绝
+	bad := "!!!not-base64!!!"
+	if err := svc.SetE2EEPassphrase("room-e2ee", &bad); err == nil {
+		t.Fatal("invalid blob must be rejected")
+	}
+
+	// 设置口令
+	good := makeMagicBlob(t)
+	if err := svc.SetE2EEPassphrase("room-e2ee", &good); err != nil {
+		t.Fatalf("set passphrase: %v", err)
+	}
+
+	// 清除（nil / 空串等价）
+	if err := svc.SetE2EEPassphrase("room-e2ee", nil); err != nil {
+		t.Fatalf("clear passphrase (nil): %v", err)
+	}
+	empty := ""
+	if err := svc.SetE2EEPassphrase("room-e2ee", &empty); err != nil {
+		t.Fatalf("clear passphrase (empty): %v", err)
+	}
+}
+
+func TestGetE2EEKeyPassphraseRoomNeverReturnsKey(t *testing.T) {
+	svc, _, _, userID := setupE2eeService(t)
+
+	// 明文房：mode=passphrase 且 magic 为空（客户端按未启用处理）
+	info, err := svc.GetE2EEKey("room-e2ee", userID)
+	if err != nil {
+		t.Fatalf("get key (plain room): %v", err)
+	}
+	if info.Mode != E2EEModePassphrase || info.Magic != "" {
+		t.Fatalf("plain room: want {passphrase, \"\"}, got {%s, %q}", info.Mode, info.Magic)
+	}
+
+	// 口令房：只回 magic，无任何 key 字段
+	good := makeMagicBlob(t)
+	if err := svc.SetE2EEPassphrase("room-e2ee", &good); err != nil {
+		t.Fatalf("set passphrase: %v", err)
+	}
+	info, err = svc.GetE2EEKey("room-e2ee", userID)
+	if err != nil {
+		t.Fatalf("get key (passphrase room): %v", err)
+	}
+	if info.Mode != E2EEModePassphrase || info.Magic != good {
+		t.Fatalf("passphrase room magic mismatch: got %q", info.Magic)
+	}
+	raw, _ := json.Marshal(info)
+	if strings.Contains(string(raw), "\"key\"") {
+		t.Fatalf("response must not contain key field: %s", raw)
+	}
+
+	// 非空间成员拒绝（errors.ErrForbidden → AUTH_FORBIDDEN）
+	if _, err := svc.GetE2EEKey("room-e2ee", "outsider-user"); err == nil {
+		t.Fatal("outsider must be forbidden")
+	} else if appErr, ok := err.(*errors.AppError); ok && appErr.Code != "AUTH_FORBIDDEN" {
+		t.Fatalf("outsider rejected with unexpected code: %s", appErr.Code)
+	}
+}
+
+func TestGenerateTokenPassphraseRoomWritesE2EEMetadata(t *testing.T) {
+	svc, _, _, userID := setupE2eeService(t)
+
+	// 口令房：token metadata 必须写 e2ee_passphrase=true
+	good := makeMagicBlob(t)
+	if err := svc.SetE2EEPassphrase("room-e2ee", &good); err != nil {
+		t.Fatalf("set passphrase: %v", err)
+	}
+	token, err := svc.GenerateToken(userID, "tester", "member", "room-e2ee")
+	if err != nil {
+		t.Fatalf("generate token: %v", err)
+	}
+	if got := tokenMetadataField(t, token, "e2ee_enabled"); got != "true" {
+		t.Fatalf("passphrase room metadata e2ee_passphrase = %q, want true", got)
+	}
+
+	// 清口令后 metadata 不再携带该键
+	if err := svc.SetE2EEPassphrase("room-e2ee", nil); err != nil {
+		t.Fatalf("clear passphrase: %v", err)
+	}
+	token, err = svc.GenerateToken(userID, "tester", "member", "room-e2ee")
+	if err != nil {
+		t.Fatalf("generate token (after clear): %v", err)
+	}
+	if got := tokenMetadataField(t, token, "e2ee_enabled"); got != "" {
+		t.Fatalf("cleared room must not carry e2ee_passphrase, got %q", got)
+	}
+}
+
 func TestStartRecordingRejectedInPassphraseRoom(t *testing.T) {
-	db := testutil.MustSetupTestDB()
-	svc := NewService(db, config.DefaultConfig(), nil)
+	svc, _, _, userID := setupE2eeService(t)
 
-	room := &model.VoiceRoom{
-		ID:                    idgen.NextString(),
-		SpaceID:               idgen.NextString(),
-		E2EEPassphraseEnabled: true,
-		E2EEMagic:             makeMagicBlob(t),
-	}
-	if err := db.Create(room).Error; err != nil {
-		t.Fatalf("failed to create voice room: %v", err)
+	// 明文房不拦（走后续正常逻辑，可能因无 LiveKit 客户端报别的错，但不允许是 E2EE 码）
+	if _, err := svc.StartRecording(userID, "room-e2ee"); err != nil {
+		if appErr, ok := err.(*errors.AppError); ok && appErr.Code == errors.VOICE_E2EE_RECORDING_UNSUPPORTED {
+			t.Fatal("plain room must not be blocked by e2ee guard")
+		}
 	}
 
-	_, err := svc.StartRecording(idgen.NextString(), room.ID)
-	if err == nil {
-		t.Fatal("expected StartRecording to be rejected in passphrase room")
+	// 口令房：VOICE_E2EE_RECORDING_UNSUPPORTED
+	good := makeMagicBlob(t)
+	if err := svc.SetE2EEPassphrase("room-e2ee", &good); err != nil {
+		t.Fatalf("set passphrase: %v", err)
 	}
-	appErr, ok := err.(*errors.AppError)
-	if !ok || appErr.Code != errors.VOICE_E2EE_RECORDING_UNSUPPORTED {
-		t.Fatalf("expected VOICE_E2EE_RECORDING_UNSUPPORTED, got %v", err)
+	if _, err := svc.StartRecording(userID, "room-e2ee"); err == nil {
+		t.Fatal("passphrase room recording must be rejected")
+	} else {
+		appErr, ok := err.(*errors.AppError)
+		if !ok {
+			t.Fatalf("want *errors.AppError, got %T: %v", err, err)
+		}
+		if appErr.Code != errors.VOICE_E2EE_RECORDING_UNSUPPORTED {
+			t.Fatalf("want VOICE_E2EE_RECORDING_UNSUPPORTED, got %s", appErr.Code)
+		}
 	}
 }

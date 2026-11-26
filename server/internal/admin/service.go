@@ -36,6 +36,23 @@ type Service struct {
 	// avoid hammering the DB on the 5s admin polling cadence.
 	runtimeStatsMu sync.Mutex
 	runtimeStatsAt time.Time
+	// mediaStatsProvider 是 voice 侧房间媒体统计快照的注入点（T-P3C-07）：
+	// 接口化避免 admin→voice import，app.go 做类型转换桥接；nil 时实时指标
+	// 三媒体字段恒 0（旧测试路径/未部署 LiveKit 回归）。
+	mediaStatsProvider func() []MediaStatsRow
+}
+
+// MediaStatsRow 是媒体统计注入 seam 的行类型（admin 侧镜像，避免 import voice）。
+type MediaStatsRow struct {
+	RoomID                string
+	PublishVideoKbps      uint32
+	SubscribedVideoLayers uint32
+	PacketLossPct         float64
+}
+
+// SetMediaStatsProvider 注入媒体统计快照来源（app.go 装配期调用一次）。
+func (s *Service) SetMediaStatsProvider(fn func() []MediaStatsRow) {
+	s.mediaStatsProvider = fn
 }
 
 // NewService creates a new admin service with default GORM-backed repositories.
@@ -96,6 +113,16 @@ func (s *Service) GetConfig() (*model.AdminConfig, error) {
 	if config.LiveKitUDPPort == 0 {
 		config.LiveKitUDPPort = 7882
 	}
+	// T-P3C-02：媒体治理三字段默认回退（同上口径，仅响应显示不写回）
+	if config.VideoMaxBitrateKbps == 0 {
+		config.VideoMaxBitrateKbps = s.cfg.VideoMaxBitrateKbps
+	}
+	if config.VideoSourcePolicy == "" {
+		config.VideoSourcePolicy = s.cfg.VideoSourcePolicy
+	}
+	if config.LiveKitUDPPort == 0 {
+		config.LiveKitUDPPort = 7882
+	}
 	return &config, nil
 }
 
@@ -128,6 +155,16 @@ func (s *Service) GetConfigRaw() (*model.AdminConfig, error) {
 	if config.LiveKitUDPPort == 0 {
 		config.LiveKitUDPPort = 7882
 	}
+	// T-P3C-02：媒体治理三字段默认回退（同上口径，仅响应显示不写回）
+	if config.VideoMaxBitrateKbps == 0 {
+		config.VideoMaxBitrateKbps = s.cfg.VideoMaxBitrateKbps
+	}
+	if config.VideoSourcePolicy == "" {
+		config.VideoSourcePolicy = s.cfg.VideoSourcePolicy
+	}
+	if config.LiveKitUDPPort == 0 {
+		config.LiveKitUDPPort = 7882
+	}
 	return &config, nil
 }
 
@@ -147,6 +184,10 @@ var allowedConfigKeys = map[string]bool{
 	"deploy_mode":      true,
 	"max_file_size":    true,
 	"max_storage_gb":   true,
+	// T-P3C-02：媒体治理配置键
+	"video_max_bitrate_kbps": true,
+	"video_cap_enforced":     true,
+	"video_source_policy":    true,
 }
 
 // UpdateConfig updates the server configuration
@@ -169,6 +210,10 @@ func (s *Service) UpdateConfig(updates map[string]interface{}) error {
 				APIPort:       s.cfg.Port,
 				MaxUsers:      s.cfg.MaxUsers,
 				DeployMode:    s.cfg.DeployMode,
+				// T-P3C-02：首建行时 env 侧值作为初始值写入（此后 DB 恒为真相源）
+				VideoMaxBitrateKbps: s.cfg.VideoMaxBitrateKbps,
+				VideoCapEnforced:    s.cfg.VideoCapEnforced,
+				VideoSourcePolicy:   s.cfg.VideoSourcePolicy,
 			}
 			if createErr := s.db.Create(&config).Error; createErr != nil {
 				return database.ClassifyError(createErr)

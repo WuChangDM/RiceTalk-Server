@@ -316,12 +316,10 @@ if [[ -f "$ENV_FILE" ]]; then
     pass "env 文件存在: $ENV_FILE"
     pub=$(env_get RRT_PUBLIC_ADDRESS); admin_pub=$(env_get RRT_ADMIN_PUBLIC_ADDRESS)
     lk_pub=$(env_get RRT_LIVEKIT_PUBLIC_URL); cors=$(env_get RRT_CORS_ORIGINS)
-    e2ee=$(env_get RRT_LIVEKIT_E2EE_ENABLED)
     [[ -n "$pub" ]] && pass "RRT_PUBLIC_ADDRESS=${pub}" || { warn "RRT_PUBLIC_ADDRESS 未设置（用默认推断或反代会错）"; action "在 $ENV_FILE 补 RRT_PUBLIC_ADDRESS（NAT 下必须为外部可达地址）"; }
     [[ -n "$lk_pub" ]] && pass "RRT_LIVEKIT_PUBLIC_URL=${lk_pub}" || warn "RRT_LIVEKIT_PUBLIC_URL 未设置（用 ws://127.0.0.1:${LK_WS_PORT} 默认，依赖桌面端 rewrite）"
     [[ -n "$admin_pub" ]] && info "RRT_ADMIN_PUBLIC_ADDRESS=${admin_pub}" || info "RRT_ADMIN_PUBLIC_ADDRESS 未设置（Admin 与 API 同源时正常）"
     [[ -n "$cors" ]] && pass "RRT_CORS_ORIGINS 已配置（$(printf '%s' "$cors" | tr ',' '\n' | wc -l | tr -d ' ') 个 origin）" || warn "RRT_CORS_ORIGINS 未配置"
-    info "RRT_LIVEKIT_E2EE_ENABLED=${e2ee:-<未设置，默认关闭>}"
     mode=$(stat -c '%a' "$ENV_FILE" 2>/dev/null || echo '?')
     case "$mode" in
         600|640|660|400) pass "env 权限 $mode（不含 other 读）" ;;
@@ -337,7 +335,7 @@ info "NAT 1:1 提醒：LiveKit 媒体端口由服务端固定（tcp ${LK_TCP_POR
 info "如需自定义外部端口，只能改 API/Admin/WS（--port-api/--port-admin/--port-lk-ws）"
 
 # ============================================================
-sec "7. LiveKit / E2EE 配置"
+sec "7. LiveKit 配置"
 # ============================================================
 lk_yaml=$(find "$DEPLOY_DIR" -maxdepth 3 -name 'livekit.yaml' 2>/dev/null | head -1)
 if [[ -n "$lk_yaml" ]]; then

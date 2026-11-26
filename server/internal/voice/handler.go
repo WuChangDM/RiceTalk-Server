@@ -62,10 +62,12 @@ func (h *Handler) RegisterRoutes(r *gin.RouterGroup) {
 		voice.POST("/recordings", middleware.RequireAdmin(), h.StartRecording)
 		voice.DELETE("/recordings", middleware.RequireAdmin(), h.StopRecording)
 		voice.GET("/recordings", h.GetRecordings)
+		voice.POST("/rooms/:id/media-stats", h.ReportMediaStats) // T-P3C-06 客户端丢包上报
+		voice.GET("/media-stats", middleware.RequireAdmin(), h.GetMediaStats)
+		// T-P42-05（DES-20261124-01）：E2EE passphrase-only 恢复。
+		// GET key：空间成员可取房间 magic 校验 blob（不下发任何密钥本体）；
+		// PUT passphrase：房间口令设置/清除，RequireAdmin（OWNER/ADMIN）。
 		voice.GET("/e2ee/key", h.GetE2EEKey)
-		voice.POST("/e2ee/key/rotate", middleware.RequireAdmin(), h.RotateE2EEKey)
-		// DES-20261006-01 §二：房间口令（零知识密钥协商）。
-		// 权限与频道/语音写接口一致（RequireAdmin：OWNER/ADMIN）。
 		voice.PUT("/e2ee/passphrase", middleware.RequireAdmin(), h.SetE2EEPassphrase)
 	}
 }
@@ -171,89 +173,6 @@ func (h *Handler) authorizeVoiceRoomAccess(c *gin.Context, roomID string) bool {
 		return false
 	}
 	return true
-}
-
-// GetE2EEKey returns the E2EE material for a room (or generates one if it doesn't exist).
-// DES-20261006-01 §二：按房间模式分派响应（data 包装保持一期结构）：
-//   - 口令房：{"mode":"passphrase","magic":"<blob>"} —— 不返回 key；
-//   - 一期模式：{"mode":"server","key":"<hex>"} —— 行为与一期一致（新增 mode 字段）。
-func (h *Handler) GetE2EEKey(c *gin.Context) {
-	roomID := c.Query("roomId")
-	if roomID == "" {
-		errors.JSONError(c, errors.ErrBadRequest.WithDetails("roomId is required"))
-		return
-	}
-	// R-04：频道可见性闸门只拦「会实际下发密钥本体」的 server 模式。
-	//   - 模式判定只读房间元数据（E2EEKeyMode），不读库取 key、不生成 key；
-	//   - 403 分支因此不会产生 e2ee_keys 行，也不写任何日志明文；
-	//   - 二期口令/客户端自持密钥模式（passphrase）不依赖服务端下发密钥，
-	//     保持既有判定顺序与可用性，不因频道可见性把口令房成员锁死。
-	// 判定顺序与 R-02 一致：DM → 404 CHANNEL_NOT_FOUND（先于 OWNER 放行）、
-	// 无权限 → 403 CHANNEL_ACCESS_DENIED、房间/频道不存在或已软删 → 404。
-	keyMode, modeErr := h.service.E2EEKeyMode(roomID)
-	if modeErr != nil {
-		errors.JSONError(c, modeErr)
-		return
-	}
-	if keyMode == E2EEModeServer && !h.authorizeVoiceRoomAccess(c, roomID) {
-		return
-	}
-
-	userID := middleware.GetUserID(c)
-	info, err := h.service.GetE2EEKey(roomID, userID)
-	if err != nil {
-		errors.JSONError(c, err)
-		return
-	}
-	if info.Mode == E2EEModePassphrase {
-		errors.Success(c, gin.H{"mode": info.Mode, "magic": info.Magic})
-		return
-	}
-	errors.Success(c, gin.H{"mode": info.Mode, "key": info.Key})
-}
-
-// SetE2EEPassphrase sets or clears the room passphrase magic blob.
-// DES-20261006-01 §二：body {"roomId": "...", "magic": "<blob>"|null}。
-// magic 非空 = 启用口令模式（≤4KB、合法 base64）；null/空 = 清除，退回一期模式。
-// 权限：路由层 RequireAdmin()（OWNER/ADMIN，与频道设置写接口一致）。
-func (h *Handler) SetE2EEPassphrase(c *gin.Context) {
-	var body struct {
-		RoomID string  `json:"roomId"`
-		Magic  *string `json:"magic"`
-	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		errors.JSONError(c, errors.ErrBadRequest)
-		return
-	}
-	if body.RoomID == "" {
-		errors.JSONError(c, errors.ErrBadRequest.WithDetails("roomId is required"))
-		return
-	}
-	if err := h.service.SetE2EEPassphrase(body.RoomID, body.Magic); err != nil {
-		errors.JSONError(c, err)
-		return
-	}
-	enabled := body.Magic != nil && *body.Magic != ""
-	errors.Success(c, gin.H{
-		"message":           map[bool]string{true: "房间口令已更新", false: "房间口令已清除"}[enabled],
-		"passphraseEnabled": enabled,
-	})
-}
-
-// RotateE2EEKey generates a new E2EE key for a room, invalidating the old one
-func (h *Handler) RotateE2EEKey(c *gin.Context) {
-	var body struct {
-		RoomID string `json:"roomId"`
-	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		errors.JSONError(c, errors.ErrBadRequest)
-		return
-	}
-	if err := h.service.RotateE2EEKey(body.RoomID); err != nil {
-		errors.JSONError(c, err)
-		return
-	}
-	errors.Success(c, gin.H{"message": "E2EE key rotated"})
 }
 
 // GetStatus returns voice service status
@@ -402,7 +321,8 @@ func (h *Handler) MuteParticipant(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.MuteParticipant(userID, body.RoomID, body.Muted); err != nil {
+	livekitSynced, err := h.service.MuteParticipant(c.Request.Context(), userID, body.RoomID, body.Muted)
+	if err != nil {
 		errors.JSONError(c, err)
 		return
 	}
@@ -421,7 +341,9 @@ func (h *Handler) MuteParticipant(c *gin.Context) {
 		h.broadcastVoiceEvent(body.RoomID, data)
 	}
 
-	errors.Success(c, gin.H{"user_id": userID, "muted": body.Muted})
+	// livekitSynced=false 表示 DB 已生效但 LiveKit 侧未同步成功（或未配置 LiveKit），
+	// 管理端据此决定是否提示用户手动重连（审计 H7）。
+	errors.Success(c, gin.H{"user_id": userID, "muted": body.Muted, "livekitSynced": livekitSynced})
 }
 
 // KickParticipant allows admin to remove a user from a voice room
@@ -435,7 +357,8 @@ func (h *Handler) KickParticipant(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.KickParticipant(userID, body.RoomID); err != nil {
+	livekitSynced, err := h.service.KickParticipant(c.Request.Context(), userID, body.RoomID)
+	if err != nil {
 		errors.JSONError(c, err)
 		return
 	}
@@ -454,7 +377,15 @@ func (h *Handler) KickParticipant(c *gin.Context) {
 		h.broadcastVoiceEvent(body.RoomID, data)
 	}
 
-	c.Status(http.StatusNoContent)
+	// H7：改 200 + body（原 204）。核心理由是让管理端看得见 LiveKit 是否同步成功；
+	// 客户端 api-core 只按 code 判失败、不读 body，因此对旧客户端向后兼容。
+	errors.Success(c, gin.H{"userId": userID, "livekitSynced": livekitSynced})
+}
+
+// Service 暴露底层 Service，供 channel 模块在删除频道后清理 LiveKit 房间（H12）。
+// 通过接口注入而非包依赖，避免 channel → voice 的循环依赖。
+func (h *Handler) Service() *Service {
+	return h.service
 }
 
 // StartRecording starts voice room recording
@@ -541,4 +472,75 @@ func (h *Handler) GetRecordings(c *gin.Context) {
 		return
 	}
 	errors.Success(c, gin.H{"recordings": recordings})
+}
+
+// ReportMediaStats 接收客户端丢包上报（T-P3C-06）：LiveKit 无服务端 per-track
+// loss 数据源，由客户端连接质量回调上报；服务端只存 min(100,max(0,v))。
+func (h *Handler) ReportMediaStats(c *gin.Context) {
+	roomID := c.Param("id")
+	if roomID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "room id required"})
+		return
+	}
+	var body struct {
+		PacketLossPct float64 `json:"packetLossPct"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body: " + err.Error()})
+		return
+	}
+	h.service.ReportPacketLoss(roomID, body.PacketLossPct)
+	errors.Success(c, gin.H{"reported": true})
+}
+
+// GetMediaStats 返回进程内房间媒体统计快照（内部/运维排查用；admin 聚合走
+// T-P3C-07 的 metrics 注入）。
+func (h *Handler) GetMediaStats(c *gin.Context) {
+	errors.Success(c, gin.H{"rooms": h.service.GetRoomMediaStats()})
+}
+
+// GetE2EEKey returns the E2EE material for a room (T-P42-05 / DES-20261124-01).
+// passphrase-only：口令房回 {"mode":"passphrase","magic":"<blob>"}，绝不返回密钥
+// 本体；明文房回 {"mode":"passphrase"}（magic 为空），客户端按未启用 E2EE 处理。
+func (h *Handler) GetE2EEKey(c *gin.Context) {
+	roomID := c.Query("roomId")
+	if roomID == "" {
+		errors.JSONError(c, errors.ErrBadRequest.WithDetails("roomId is required"))
+		return
+	}
+	userID := middleware.GetUserID(c)
+	info, err := h.service.GetE2EEKey(roomID, userID)
+	if err != nil {
+		errors.JSONError(c, err)
+		return
+	}
+	errors.Success(c, gin.H{"mode": info.Mode, "magic": info.Magic})
+}
+
+// SetE2EEPassphrase sets or clears the room passphrase magic blob.
+// body {"roomId": "...", "magic": "<blob>"|null}。
+// magic 非空 = 启用口令模式（≤4KB、合法 base64）；null/空 = 清除，退回明文房。
+// 权限：路由层 RequireAdmin()（OWNER/ADMIN，与频道设置写接口一致）。
+func (h *Handler) SetE2EEPassphrase(c *gin.Context) {
+	var body struct {
+		RoomID string  `json:"roomId"`
+		Magic  *string `json:"magic"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		errors.JSONError(c, errors.ErrBadRequest)
+		return
+	}
+	if body.RoomID == "" {
+		errors.JSONError(c, errors.ErrBadRequest.WithDetails("roomId is required"))
+		return
+	}
+	if err := h.service.SetE2EEPassphrase(body.RoomID, body.Magic); err != nil {
+		errors.JSONError(c, err)
+		return
+	}
+	enabled := body.Magic != nil && *body.Magic != ""
+	errors.Success(c, gin.H{
+		"message":           map[bool]string{true: "房间口令已更新", false: "房间口令已清除"}[enabled],
+		"passphraseEnabled": enabled,
+	})
 }

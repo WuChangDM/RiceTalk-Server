@@ -41,6 +41,10 @@
 #                    旧 storage 归档到 <部署目录>\_storage.bak.<ts>，随后新建空库（可回滚）。
 #                    **升级不要用它**，升级用 -SkipDeploy -FromBundle
 #   -DryRun          只打印将要做什么，不做任何改动
+#   -InstallTask     注册/加固计划任务「-TaskName」（默认 RidgeRiceTalk-Server）：
+#                    开机启动（AtStartup）+ SYSTEM + ExecutionTimeLimit=PT0S（解除默认 72h 上限）
+#                    + 电池开关关闭 + 崩溃重启 3 次；已存在则幂等更新设置，不重建任务、不中断服务
+#   -TaskName        计划任务名（默认 RidgeRiceTalk-Server）；不带 -InstallTask 时仅做部署门禁校验
 # -----------------------------------------------------------------
 param(
     [Parameter(Mandatory = $true)]
@@ -66,6 +70,9 @@ param(
     [switch]$WithConsole,
     [switch]$NoConsole,
     [switch]$NoFirewall,
+    [switch]$InstallTask,
+    [string]$TaskName = "RidgeRiceTalk-Server",
+    [string]$TaskUser = "SYSTEM",
     [switch]$DryRun
 )
 
@@ -143,6 +150,15 @@ $Launcher  = Join-Path $DeployDir "启动服务端.cmd"
 $AdminUrl  = "${AdminBase}/admin/"
 $HealthUrl = "http://127.0.0.1:$PortApi/api/health"
 $LiveKitExe = Join-Path (Join-Path $DeployDir "livekit") "livekit-server.exe"
+$HeadlessLauncher = Join-Path $DeployDir "start-server-headless.cmd"
+
+# DEPLOY-2：计划任务加固库（ExecutionTimeLimit=PT0S，解除 Windows 默认 72h 上限）
+$TaskLib = Join-Path $ScriptDir "lib\windows-task.ps1"
+if (Test-Path -LiteralPath $TaskLib) {
+    . $TaskLib
+} else {
+    warn "缺少计划任务加固库：$TaskLib（-InstallTask 与任务门禁不可用）"
+}
 
 function Assert-PortUnique() {
     $pairs = @(
@@ -373,6 +389,24 @@ if ($DryRun) {
         info "将生成：$EnvProd / $EnvRuntime（对外端口 + LiveKit 公网地址）"
     }
     info "将生成：$Launcher"
+    info "将生成：$HeadlessLauncher（计划任务用无窗口启动器，日志重定向到 logs\\server-stdout.log）"
+    if ($InstallTask) {
+        info "将注册/加固计划任务：$TaskName（AtStartup / SYSTEM / ExecutionTimeLimit=PT0S / 电池开关关闭）"
+        $planTask = Register-RidgeTalkTask -TaskName $TaskName -TaskUser $TaskUser -LauncherPath $HeadlessLauncher -Plan
+        info ("计划任务动作：{0}" -f $planTask.Action)
+        if ($planTask.Existed) {
+            info ("任务已存在：将把 ExecutionTimeLimit {0} → PT0S（只改设置，不重建任务、不重启服务）" -f $planTask.BeforeExecutionTimeLimit)
+        } else {
+            info "任务不存在：将新建（不自动启动服务端）"
+        }
+    } else {
+        $dryTask = Get-RidgeTalkTaskInfo -TaskName $TaskName
+        if ($dryTask.Exists) {
+            info ("将校验计划任务：{0}（当前 ExecutionTimeLimit={1}）" -f $TaskName, $dryTask.ExecutionTimeLimit)
+        } else {
+            info "计划任务：$TaskName 不存在，跳过（未带 -InstallTask 不会创建）"
+        }
+    }
     info "将启动：常驻控制台窗口（$ServerDir\ridgericetalk.exe）"
     info "将安装：桌面控制台 $(Join-Path $DeployDir 'console\ServerConsole.exe')"
     info "将打开：$AdminUrl"
@@ -428,7 +462,7 @@ if ($SkipDeploy) {
     }
     if ($targetNonEmpty -and $Force) {
         info "已指定 -Force：清理旧的 server/migrations/console/scripts 后覆盖"
-        # 覆盖升级前先停掉本实例：按 ExecutablePath 精确匹配，避免 taskkill /IM 按镜像名误杀同机其它实例。
+        # 覆盖升级前先停掉本实例：按 ExecutablePath 精确匹配，避免 taskkill 的 /IM（按镜像名） 按镜像名误杀同机其它实例。
         $runningExe = Join-Path $ServerDir "ridgericetalk.exe"
         if (Test-Path $runningExe) {
             $runningTarget = [IO.Path]::GetFullPath($runningExe)
@@ -691,6 +725,47 @@ $cmdLines = @(
 Set-Content -Path $Launcher -Value ($cmdLines -join "`r`n") -Encoding utf8
 ok "已生成启动器：$Launcher"
 
+# ============================================================
+# 计划任务加固（DEPLOY-2）
+# Windows 计划任务默认 ExecutionTimeLimit=PT72H：常驻服务会在启动满 72 小时后
+# 被 Task Scheduler 终止（t46 2026-11-04 实测 Last Result=0x41306、日志 signal=terminated）。
+# 这里生成无窗口启动器，并按需注册/幂等加固任务；任务存在但未解除上限时部署门禁失败。
+# ============================================================
+try {
+    $null = New-RidgeTalkHeadlessLauncher -ServerDir $ServerDir -LogDir $LogDir -LauncherPath $HeadlessLauncher
+    ok "已生成无窗口启动器（计划任务用）：$HeadlessLauncher"
+} catch {
+    warn "生成无窗口启动器失败：$($_.Exception.Message)"
+}
+
+if ($InstallTask) {
+    try {
+        $reg = Register-RidgeTalkTask -TaskName $TaskName -TaskUser $TaskUser -LauncherPath $HeadlessLauncher -Repair
+        if ($reg.Created) {
+            $regInfo = Get-RidgeTalkTaskInfo -TaskName $TaskName
+            ok ("已注册计划任务：{0}（{1} / {2} / ExecutionTimeLimit={3} / 电池开关关闭）" -f $TaskName, $regInfo.Trigger, $regInfo.Principal, $reg.AfterExecutionTimeLimit)
+            info ("开机自启已启用；本次部署不自动启动该任务（服务端仍按步骤 4 常驻窗口启动）")
+        } elseif ($reg.Updated) {
+            ok ("已加固既存计划任务：{0}（ExecutionTimeLimit {1} → {2}；只改设置，未重建任务、未重启服务）" -f $TaskName, $reg.BeforeExecutionTimeLimit, $reg.AfterExecutionTimeLimit)
+        } else {
+            info ("计划任务已存在且无需更新：{0}（当前 ExecutionTimeLimit={1}）" -f $TaskName, $reg.AfterExecutionTimeLimit)
+        }
+    } catch {
+        fail "注册/加固计划任务失败（需要管理员权限）：$($_.Exception.Message)"
+        exit 1
+    }
+}
+
+# 部署门禁：计划任务存在时，ExecutionTimeLimit 必须是 PT0S（DEPLOY-2）
+$taskGate = Test-RidgeTalkTaskGate -TaskName $TaskName
+if ($taskGate.Ok) {
+    ok ("计划任务门禁通过：{0}" -f $taskGate.Message)
+} else {
+    fail ("计划任务门禁失败：{0}" -f $taskGate.Message)
+    fail "这会在大约 72 小时后导致服务端被系统终止；请加 -InstallTask 重跑本脚本修复后再次部署。"
+    exit 1
+}
+
 if ($NoStart) {
     info "已指定 -NoStart，不启动服务端"
 } else {
@@ -748,11 +823,11 @@ if ($NoConsole) {
     if (Test-Path $consoleExe) {
         New-Item -ItemType Directory -Force -Path $consoleOut | Out-Null
         # 停止脚本：只结束本部署目录下的 ridgericetalk.exe。
-        # 用 taskkill /IM ridgericetalk.exe 会按镜像名批量杀，误杀同机其它实例/同名进程（本项目曾因此误杀客户端），
+        # 用 taskkill 的 /IM（按镜像名） ridgericetalk.exe 会按镜像名批量杀，误杀同机其它实例/同名进程（本项目曾因此误杀客户端），
         # 故改为按 ExecutablePath 精确匹配的 PowerShell 脚本。
         $serverExePath = Join-Path (Join-Path $DeployDir "server") "ridgericetalk.exe"
                 # 停止脚本：只结束本部署目录下的 ridgericetalk.exe 与 livekit-server.exe（含包内 LiveKit）。
-        # 用 taskkill /IM 会按镜像名批量杀，误杀同机其它实例/同名进程（本项目曾因此误杀客户端），
+        # 用 taskkill 的 /IM（按镜像名） 会按镜像名批量杀，误杀同机其它实例/同名进程（本项目曾因此误杀客户端），
         # 故改为按 ExecutablePath 精确匹配的 PowerShell 脚本。
         $serverExePath = Join-Path (Join-Path $DeployDir "server") "ridgericetalk.exe"
         $stopScript = Join-Path $consoleOut "stop-server.ps1"
@@ -862,6 +937,17 @@ $consoleExeHint = Join-Path $DeployDir "console\ServerConsole.exe"
 if (Test-Path $consoleExeHint) {
     Write-Host "  $CWhite桌面控制台$CReset $consoleExeHint（快捷方式：桌面 / 开始菜单）"
 }
+$summaryTask = Get-RidgeTalkTaskInfo -TaskName $TaskName
+if ($summaryTask.Exists) {
+    $limitText = $summaryTask.ExecutionTimeLimit
+    if (Test-RidgeTalkTaskLimitOk -Info $summaryTask) {
+        Write-Host "  $CWhite计划任务$CReset   $TaskName（ExecutionTimeLimit=$limitText，已解除 72h 上限）"
+    } else {
+        Write-Host "  $CWhite计划任务$CReset   $CRed$TaskName（ExecutionTimeLimit=$limitText，约 72h 后会被系统终止；加 -InstallTask 修复）$CReset"
+    }
+} else {
+    Write-Host "  $CWhite计划任务$CReset   未注册（如需开机自启+长稳：加 -InstallTask 重跑）"
+}
 Write-Host ""
 Write-Host "  $CGray首次使用：控制面板首次打开需初始化 Owner，引导令牌打印在常驻窗口 / $LogDir 的启动日志里。$CReset"
 Write-Host ""
@@ -869,5 +955,6 @@ Write-Host ""
 # ============================================================
 # 回写文档与 CHANGELOG（由 Agent 完成，脚本不自动改仓库）
 # ============================================================
-info "如需开机自启：Win+R 输入 shell:startup，把「启动服务端.cmd」的快捷方式放进去"
+info "如需开机自启：加 -InstallTask 重跑本脚本（注册计划任务并解除 Windows 默认 72h 执行时长上限）"
+info "长稳部署务必确认计划任务 ExecutionTimeLimit=PT0S，否则服务端会在启动满 72 小时后被系统终止（DEPLOY-2）"
 exit 0
